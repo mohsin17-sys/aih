@@ -107,6 +107,10 @@ func NewAgent(wd string, approver func(agent.ApprovalRequest) bool) (*agent.Agen
 
 	if approver != nil {
 		ag.Approve = approver
+	} else if cfg.Safety.AutoApproveAll {
+		// Unattended headless runs: approve every sensitive call (runners,
+		// MCP servers, writes, shell). The TUI never takes this path.
+		ag.Approve = func(r agent.ApprovalRequest) bool { return true }
 	} else {
 		ag.Approve = func(r agent.ApprovalRequest) bool {
 			return (r.Tool == "write_file" && cfg.Safety.AutoApproveWrite) ||

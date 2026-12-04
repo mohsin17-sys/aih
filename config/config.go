@@ -47,7 +47,7 @@ type ServiceCfg struct {
 	Name    string            `toml:"name"`
 	Command string            `toml:"command"`
 	Args    []string          `toml:"args"`
-	Env     map[string]string `toml:"env"` // extra environment (OLLAMA_MODELS, OLLAMA_CONTEXT_LENGTH, ...)
+	Env     map[string]string `toml:"env"`      // extra environment (OLLAMA_MODELS, OLLAMA_CONTEXT_LENGTH, ...)
 	Port    int               `toml:"port"`     // readiness probe: TCP port on 127.0.0.1
 	LogFile string            `toml:"log_file"` // stdout/stderr sink; default /tmp/friday-<name>.log
 }
@@ -56,11 +56,11 @@ type ServiceCfg struct {
 // spawns these on launch and tears them down on every exit path so the GPU
 // is released for other uses (e.g. gaming).
 type BackendsCfg struct {
-	Enabled       bool         `toml:"enabled"`
-	ReleaseOnExit bool         `toml:"release_on_exit"`
+	Enabled       bool `toml:"enabled"`
+	ReleaseOnExit bool `toml:"release_on_exit"`
 	// IdleReleaseMinutes applies to `friday mcp-serve`: GPU backends spawned
 	// for a task are stopped again after this many idle minutes (0 = 5).
-	IdleReleaseMinutes int         `toml:"idle_release_minutes"`
+	IdleReleaseMinutes int          `toml:"idle_release_minutes"`
 	Services           []ServiceCfg `toml:"services"`
 }
 
@@ -122,9 +122,13 @@ type Config struct {
 	} `toml:"jev"`
 
 	Safety struct {
-		AutoApproveWrite bool    `toml:"auto_approve_write"`
-		AutoApproveShell bool    `toml:"auto_approve_shell"`
-		MaxCostUSD       float64 `toml:"max_cost_usd"`
+		AutoApproveWrite bool `toml:"auto_approve_write"`
+		AutoApproveShell bool `toml:"auto_approve_shell"`
+		// AutoApproveAll approves EVERY sensitive call in headless (-e) mode,
+		// including delegation runners and MCP tools flagged approve = true.
+		// The TUI ignores it and always asks. Intended for unattended runs.
+		AutoApproveAll bool    `toml:"auto_approve_all"`
+		MaxCostUSD     float64 `toml:"max_cost_usd"`
 	} `toml:"safety"`
 
 	Backends BackendsCfg `toml:"backends"`
