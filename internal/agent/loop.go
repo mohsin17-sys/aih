@@ -81,6 +81,19 @@ func (a *Agent) Step(ctx context.Context) (done bool, err error) {
 
 	assistantMsg := res.Messages[0]
 	if len(assistantMsg.ToolCalls) == 0 {
+		// Recovery: some models emit the call as text markup. Parse it so an
+		// unattended run does not silently stop on a text-only turn.
+		if calls := parseTextToolCalls(assistantMsg.Content); len(calls) > 0 {
+			assistantMsg.ToolCalls = calls
+			if idx := strings.Index(assistantMsg.Content, "<function="); idx >= 0 {
+				assistantMsg.Content = strings.TrimSpace(assistantMsg.Content[:idx])
+			}
+			a.Messages[len(a.Messages)-1] = assistantMsg
+			a.record(Event{Type: "error", Tool: "planner",
+				Result: "model emitted tool call as text; recovered by fallback parser"})
+		}
+	}
+	if len(assistantMsg.ToolCalls) == 0 {
 		a.record(Event{Type: "assistant", Content: assistantMsg.Content})
 		return true, nil
 	}
