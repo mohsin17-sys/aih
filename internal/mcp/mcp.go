@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"sort"
 	"strings"
 	"sync"
 	"syscall"
@@ -23,14 +24,17 @@ const protocolVersion = "2024-11-05"
 
 // Registry holds every connected MCP server.
 type Registry struct {
-	cfg     map[string]config.MCPServerCfg
-	mu      sync.Mutex
-	clients []*Client
-	tools   map[string]*agent.ToolHandler
+	cfg map[string]config.MCPServerCfg
+	mu  sync.Mutex
+	// clients is the live server list; byServer indexes each server's
+	// tools by their ORIGINAL tool name for gateway routing.
+	clients  []*Client
+	byServer map[string]map[string]*agent.ToolHandler
+	count    int
 }
 
 func NewRegistry(servers map[string]config.MCPServerCfg) *Registry {
-	return &Registry{cfg: servers, tools: map[string]*agent.ToolHandler{}}
+	return &Registry{cfg: servers, byServer: map[string]map[string]*agent.ToolHandler{}}
 }
 
 // ConnectAll starts every enabled server, handshakes, and discovers tools.
@@ -39,7 +43,8 @@ func NewRegistry(servers map[string]config.MCPServerCfg) *Registry {
 func (r *Registry) ConnectAll() error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.tools = map[string]*agent.ToolHandler{}
+	r.byServer = map[string]map[string]*agent.ToolHandler{}
+	r.count = 0
 	var problems []string
 	for name, cfg := range r.cfg {
 		if !cfg.Enabled || cfg.Command == "" {
@@ -51,9 +56,8 @@ func (r *Registry) ConnectAll() error {
 			continue
 		}
 		r.clients = append(r.clients, c)
-		for _, t := range c.tools {
-			r.tools[t.Name] = t
-		}
+		r.byServer[name] = c.byTool
+		r.count += len(c.byTool)
 	}
 	if len(problems) > 0 {
 		return fmt.Errorf("mcp servers failed to start: %s", strings.Join(problems, "; "))
@@ -61,22 +65,121 @@ func (r *Registry) ConnectAll() error {
 	return nil
 }
 
-// Tools returns the handlers discovered from all connected servers.
+// Gateways returns ONE ToolHandler per connected server. Each gateway takes
+// {tool, arguments} and routes to that server's tool. This keeps the
+// planner prompt small (~one entry per server instead of one per tool) —
+// with 11 servers exposing ~190 tools, per-tool registration alone exceeds
+// most local models' context windows.
+func (r *Registry) Gateways() map[string]*agent.ToolHandler {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := map[string]*agent.ToolHandler{}
+	for name, cfg := range r.cfg {
+		tools := r.byServer[name]
+		if len(tools) == 0 {
+			continue
+		}
+		out[gatewayName(name)] = gatewayTool(name, cfg, tools)
+	}
+	return out
+}
+
+func gatewayName(server string) string {
+	return sanitizeToolName("mcp", server)
+}
+
+func gatewayTool(server string, cfg config.MCPServerCfg, tools map[string]*agent.ToolHandler) *agent.ToolHandler {
+	names := make([]string, 0, len(tools))
+	for n := range tools {
+		names = append(names, strings.TrimPrefix(n, "mcp_"+server+"_"))
+	}
+	sort.Strings(names)
+	desc := fmt.Sprintf("[mcp:%s] Run a tool on the %s MCP server. Available tools: %s. "+
+		"Call mcp_list_tools with this server name first if you need a tool's exact parameters.",
+		server, server, strings.Join(names, ", "))
+	callTimeout := time.Duration(cfg.TimeoutSeconds) * time.Second
+	if callTimeout <= 0 {
+		callTimeout = 300 * time.Second
+	}
+	approve := cfg.Approve
+	return &agent.ToolHandler{
+		Name:        gatewayName(server),
+		Description: clip(desc, 1400),
+		Parameters: map[string]any{
+			"tool":      map[string]any{"type": "string", "description": "Tool name (without the mcp_<server>_ prefix)"},
+			"arguments": map[string]any{"type": "object", "description": "Arguments object for that tool"},
+		},
+		Required:  []string{"tool"},
+		Sensitive: approve,
+		Run: func(tc agent.ToolContext, args map[string]any) (string, error) {
+			toolName, _ := args["tool"].(string)
+			if toolName == "" {
+				return "", fmt.Errorf("tool is required")
+			}
+			handler, ok := tools["mcp_"+server+"_"+sanitizeToolName(toolName)]
+			if !ok {
+				// tolerate exact names that are already fully qualified
+				handler, ok = tools[sanitizeToolName(toolName)]
+			}
+			if !ok {
+				return "", fmt.Errorf("unknown tool %q on server %q; call mcp_list_tools to see valid names", toolName, server)
+			}
+			callArgs, _ := args["arguments"].(map[string]any)
+			if callArgs == nil {
+				callArgs = map[string]any{}
+			}
+			return handler.Run(tc, callArgs)
+		},
+	}
+}
+
+// Tools returns every discovered handler keyed by its full name
+// (mcp_<server>_<tool>). Diagnostic use — the agent sees gateways instead.
 func (r *Registry) Tools() map[string]*agent.ToolHandler {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := make(map[string]*agent.ToolHandler, len(r.tools))
-	for k, v := range r.tools {
-		out[k] = v
+	out := make(map[string]*agent.ToolHandler)
+	for _, tools := range r.byServer {
+		for k, v := range tools {
+			out[k] = v
+		}
 	}
 	return out
+}
+
+// ServerToolNames returns the original tool names for one server.
+func (r *Registry) ServerToolNames(server string) ([]string, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	tools, ok := r.byServer[server]
+	if !ok {
+		return nil, false
+	}
+	names := make([]string, 0, len(tools))
+	for name := range tools {
+		names = append(names, strings.TrimPrefix(name, "mcp_"+server+"_"))
+	}
+	sort.Strings(names)
+	return names, true
+}
+
+// LookupTool routes one original tool name to its handler.
+func (r *Registry) LookupTool(server, tool string) (*agent.ToolHandler, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	tools, ok := r.byServer[server]
+	if !ok {
+		return nil, false
+	}
+	h, ok := tools["mcp_"+server+"_"+sanitizeToolName(tool)]
+	return h, ok
 }
 
 // Count returns how many MCP tools were discovered.
 func (r *Registry) Count() int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return len(r.tools)
+	return r.count
 }
 
 // CloseAll terminates every server process this registry spawned.
@@ -101,6 +204,7 @@ type Client struct {
 	lines  chan lineOrErr // sole consumer of c.stdout is the pump goroutine
 	nextID int
 	tools  []*agent.ToolHandler
+	byTool map[string]*agent.ToolHandler // original tool name -> handler
 }
 
 // io_WriteCloser avoids importing io just for one interface.
@@ -140,6 +244,7 @@ func connect(name string, cfg config.MCPServerCfg) (*Client, error) {
 		stdin:  stdin,
 		stdout: bufio.NewReaderSize(stdout, 4*1024*1024),
 		lines:  make(chan lineOrErr, 64),
+		byTool: map[string]*agent.ToolHandler{},
 	}
 	go c.pump()
 	if err := c.handshake(); err != nil {
@@ -304,7 +409,9 @@ func (c *Client) discoverTools() error {
 		return err
 	}
 	for _, t := range out.Tools {
-		c.tools = append(c.tools, c.wrapTool(t))
+		h := c.wrapTool(t)
+		c.tools = append(c.tools, h)
+		c.byTool[t.Name] = h
 	}
 	return nil
 }
@@ -324,12 +431,16 @@ func sanitizeToolName(parts ...string) string {
 	return b.String()
 }
 
-// Tool-schema budgets. MCP servers (playwright, docker, godot, ...) ship
-// huge descriptions; untrimmed they push the planner prompt past 40k tokens
-// and local models truncate it, corrupting the tool list.
+// Tool-schema budgets. MCP servers (godot, playwright, docker, ...) ship
+// enormous schemas — untrimmed the planner prompt passes 48k tokens, and a
+// context-truncated tool list corrupts the model's view (it answers with
+// nothing). Compaction is progressive and hard-bounded per tool.
 const (
-	maxToolDesc  = 300
-	maxParamDesc = 150
+	maxToolDesc   = 240
+	maxParamDesc  = 100
+	maxProperties = 10
+	// schemaBudget caps one tool's serialized parameter schema.
+	schemaBudget = 700
 )
 
 func (c *Client) wrapTool(t remoteTool) *agent.ToolHandler {
@@ -356,7 +467,7 @@ func (c *Client) wrapTool(t remoteTool) *agent.ToolHandler {
 			required = schema.Required
 		}
 	}
-	trimParamDescriptions(params)
+	compactSchema(params, required)
 	return &agent.ToolHandler{
 		Name:        fullName,
 		Description: desc,
@@ -369,26 +480,179 @@ func (c *Client) wrapTool(t remoteTool) *agent.ToolHandler {
 	}
 }
 
-// trimParamDescriptions shortens "description" strings inside a tool's
-// parameter properties (recursively for nested objects) in place.
-func trimParamDescriptions(props map[string]any) {
+// compactSchema shrinks a tool's parameter schema in place until it fits
+// schemaBudget. Degradation order: trim descriptions, flatten nested
+// schemas, drop optional properties, cap enums, keep required only. The
+// final fallback guarantees the budget unconditionally.
+func compactSchema(props map[string]any, required []string) {
+	if props == nil {
+		return
+	}
+	trimValues(props, maxParamDesc)
+	limitProperties(props, required, maxProperties*2)
+	if schemaSize(props) <= schemaBudget {
+		return
+	}
+	flattenNested(props)
+	capEnums(props, 8)
+	if schemaSize(props) <= schemaBudget {
+		return
+	}
+	stripDescriptions(props)
+	if schemaSize(props) <= schemaBudget {
+		return
+	}
+	keep := propertySet(required)
+	keepRequiredOnly(props, keep)
+	capEnums(props, 4)
+	if schemaSize(props) <= schemaBudget {
+		return
+	}
+	limitProperties(props, required, maxProperties)
+	if schemaSize(props) <= schemaBudget {
+		return
+	}
+	// hard fallback: schema stays unreadable no matter what — keep the
+	// required key names and let the model ask via a plain string
+	var req []string
+	for _, r := range required {
+		req = append(req, r)
+	}
+	for k := range props {
+		delete(props, k)
+	}
+	if len(req) == 0 {
+		props["_note"] = map[string]any{
+			"type":        "string",
+			"description": "schema too large to include; pass the arguments you know are needed",
+		}
+	} else {
+		props["_keys"] = map[string]any{
+			"type":        "string",
+			"description": "JSON object with these keys: " + strings.Join(req, ", "),
+		}
+	}
+}
+
+// capEnums truncates enum arrays to their first n values.
+func capEnums(props map[string]any, n int) {
+	for _, v := range props {
+		prop, ok := v.(map[string]any)
+		if !ok {
+			continue
+		}
+		if e, ok := prop["enum"].([]any); ok && len(e) > n {
+			prop["enum"] = append(e[:n:n], fmt.Sprintf("…+%d more", len(e)-n))
+		}
+		if nested, ok := prop["properties"].(map[string]any); ok {
+			capEnums(nested, n)
+		}
+	}
+}
+
+// trimValues shortens description strings anywhere in the schema.
+func trimValues(props map[string]any, n int) {
 	for _, v := range props {
 		prop, ok := v.(map[string]any)
 		if !ok {
 			continue
 		}
 		if d, ok := prop["description"].(string); ok {
-			prop["description"] = clip(d, maxParamDesc)
+			prop["description"] = clip(d, n)
 		}
-		if nested, ok := prop["items"].(map[string]any); ok {
-			if inner, ok := nested["properties"].(map[string]any); ok {
-				trimParamDescriptions(inner)
-			}
-		}
-		if inner, ok := prop["properties"].(map[string]any); ok {
-			trimParamDescriptions(inner)
+		if nested, ok := prop["properties"].(map[string]any); ok {
+			trimValues(nested, n)
 		}
 	}
+}
+
+// flattenNested replaces array/object sub-schemas with bare types; nested
+// trees are the single biggest source of schema bloat.
+func flattenNested(props map[string]any) {
+	for _, v := range props {
+		prop, ok := v.(map[string]any)
+		if !ok {
+			continue
+		}
+		if it, ok := prop["items"].(map[string]any); ok {
+			typ, _ := it["type"].(string)
+			if typ == "" {
+				typ = "any"
+			}
+			prop["items"] = map[string]any{"type": typ}
+		}
+		if _, ok := prop["properties"]; ok {
+			delete(prop, "properties")
+			prop["type"] = "object"
+			prop["description"] = "object (use required keys only)"
+		}
+	}
+}
+
+// limitProperties keeps at most n properties, preferring required ones.
+func limitProperties(props map[string]any, required []string, n int) {
+	if len(props) <= n {
+		return
+	}
+	keep := propertySet(required)
+	for k := range props {
+		if len(keep) >= n {
+			break
+		}
+		keep[k] = true
+	}
+	for k := range props {
+		if !keep[k] {
+			delete(props, k)
+		}
+	}
+}
+
+func propertySet(required []string) map[string]bool {
+	keep := map[string]bool{}
+	for _, r := range required {
+		keep[r] = true
+	}
+	return keep
+}
+
+// stripDescriptions removes description keys recursively.
+func stripDescriptions(props map[string]any) {
+	for _, v := range props {
+		if prop, ok := v.(map[string]any); ok {
+			delete(prop, "description")
+			if nested, ok := prop["properties"].(map[string]any); ok {
+				stripDescriptions(nested)
+			}
+		}
+	}
+}
+
+// keepRequiredOnly reduces every property to bare type information.
+func keepRequiredOnly(props map[string]any, keep map[string]bool) {
+	for k, v := range props {
+		prop, ok := v.(map[string]any)
+		if !ok {
+			continue
+		}
+		if !keep[k] {
+			typ, _ := prop["type"].(string)
+			props[k] = map[string]any{"type": typ}
+			continue
+		}
+		for key := range prop {
+			switch key {
+			case "type", "enum", "required":
+			default:
+				delete(prop, key)
+			}
+		}
+	}
+}
+
+func schemaSize(props map[string]any) int {
+	b, _ := json.Marshal(props)
+	return len(b)
 }
 
 func clip(s string, n int) string {

@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"aiharness/internal/providers"
 )
@@ -21,7 +22,10 @@ Rules:
 - when the task is complete, reply with a short summary and no tool calls`
 
 type Agent struct {
-	Planner  providers.Planner
+	Planner providers.Planner
+	// Preplan, when non-nil, drafts an initial plan before the first step
+	// (see Run). The main planner remains the executor.
+	Preplan  providers.Planner
 	Tools    map[string]*ToolHandler
 	Approve  Approver
 	WorkDir  string
@@ -105,6 +109,7 @@ func (a *Agent) Step(ctx context.Context) (done bool, err error) {
 }
 
 func (a *Agent) Run(ctx context.Context, maxSteps int) error {
+	a.applyPreplan()
 	for i := 0; i < maxSteps; i++ {
 		done, err := a.Step(ctx)
 		if err != nil {
@@ -115,6 +120,43 @@ func (a *Agent) Run(ctx context.Context, maxSteps int) error {
 		}
 	}
 	return fmt.Errorf("max steps (%d) reached", maxSteps)
+}
+
+// applyPreplan consults the preplan model (if configured) for an initial
+// plan and injects it as a system message. Failure is non-fatal: the main
+// planner simply starts without a draft.
+func (a *Agent) applyPreplan() {
+	if a.Preplan == nil {
+		return
+	}
+	task := ""
+	for _, m := range a.Messages {
+		if m.Role == "user" {
+			task = m.Content
+			break
+		}
+	}
+	if task == "" {
+		return
+	}
+	system := `Draft a concise step-by-step execution plan for the task below.
+Steps only — no code, no prose beyond the steps. The calling agent executes
+the steps itself with its own tools.`
+	res, err := a.Preplan.Chat([]providers.Message{
+		{Role: "system", Content: system},
+		{Role: "user", Content: task},
+	}, nil)
+	if err != nil {
+		a.record(Event{Type: "error", Tool: "preplan", Result: err.Error()})
+		return
+	}
+	plan := strings.TrimSpace(res.Messages[0].Content)
+	a.Messages = append(a.Messages, providers.Message{
+		Role: "system",
+		Content: fmt.Sprintf("Initial plan drafted by %s — you are the executor; adapt it as you learn from tool results:\n%s",
+			res.Via, plan),
+	})
+	a.record(Event{Type: "usage", Tool: "preplan", Args: map[string]any{"planner": res.Via}})
 }
 
 func (a *Agent) runTool(ctx context.Context, name string, args map[string]any) (string, error) {

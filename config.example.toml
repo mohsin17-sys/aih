@@ -41,7 +41,7 @@ idle_release_minutes = 5
 name = "ollama"
 command = "ollama"
 args = ["serve"]
-env = { OLLAMA_MODELS = "/Volumes/Development/ollama_models", OLLAMA_CONTEXT_LENGTH = "8192", OLLAMA_KV_CACHE_TYPE = "q8_0" }
+env = { OLLAMA_MODELS = "/Volumes/Development/ollama_models", OLLAMA_CONTEXT_LENGTH = "8192", OLLAMA_KV_CACHE_TYPE = "q8_0", OLLAMA_NUM_PARALLEL = "1" }
 port = 11434                                   # readiness probe
 log_file = "/tmp/friday-ollama.log"            # if ollama is already running, friday uses it and does not kill it
 

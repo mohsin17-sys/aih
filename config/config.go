@@ -108,9 +108,13 @@ type Config struct {
 	} `toml:"editor"`
 
 	Models struct {
-		Main     ModelCfg `toml:"main"`     // primary planner
+		Main     ModelCfg `toml:"main"`     // primary planner, drives the loop
 		Fallback ModelCfg `toml:"fallback"` // used when main is unreachable
 		Editor   ModelCfg `toml:"editor"`   // large-content generation
+		// Preplan optionally drafts an initial plan before the main model
+		// starts executing (e.g. a big-context online model plans, the fast
+		// local model drives). Empty = disabled.
+		Preplan ModelCfg `toml:"preplan"`
 	} `toml:"models"`
 
 	Jev struct {

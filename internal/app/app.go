@@ -2,6 +2,10 @@
 package app
 
 import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"sync"
 	"time"
 
 	"aiharness/config"
@@ -56,32 +60,41 @@ func NewAgent(wd string, approver func(agent.ApprovalRequest) bool) (*agent.Agen
 		tools["generate_edit"] = agent.GenerateEditTool(editor)
 	}
 
-	// ---- MCP servers as tools ----
+	// ---- MCP servers as gateway tools ----
+	// 11 servers expose ~190 tools; registering each tool would blow past
+	// local context windows. Each server gets ONE gateway tool; schemas are
+	// fetched on demand via mcp_list_tools.
 	registry := mcp.NewRegistry(cfg.MCP.Servers)
 	if err := registry.ConnectAll(); err != nil {
 		// partial failures are non-fatal: keep the servers that did start,
 		// and give the agent a tool to read the failure report
 		tools["mcp_status"] = &agent.ToolHandler{
 			Name:        "mcp_status",
-			Description: "Reports which MCP servers failed to start (call if earlier mcp_* tools errored with unknown tool).",
+			Description: "Reports which MCP servers failed to start (call if a gateway errors with unknown server).",
 			Parameters:  map[string]any{},
 			Run: func(tc agent.ToolContext, args map[string]any) (string, error) {
 				return err.Error(), nil
 			},
 		}
 	}
-	for name, handler := range registry.Tools() {
-		tools[name] = handler
+	for name, gateway := range registry.Gateways() {
+		tools[name] = gateway
 	}
+	tools["mcp_list_tools"] = listMCPToolsTool(registry)
 
 	// ---- delegation runners (claude_run, vibe_run, agy_run, nvidia_run, subq_run) ----
-	for name, handler := range runners.Build(cfg.Runners) {
+	runnerTools := runners.Build(cfg.Runners)
+	for name, handler := range runnerTools {
 		tools[name] = handler
+	}
+	if len(runnerTools) > 0 {
+		tools["delegate_parallel"] = delegateParallelTool(runnerTools)
 	}
 
 	shutdowns := []func(){registry.CloseAll, bm.Stop}
 	ag := &agent.Agent{
 		Planner:  planner,
+		Preplan:  buildPreplan(cfg),
 		Tools:    tools,
 		WorkDir:  wd,
 		Messages: []providers.Message{{Role: "system", Content: agent.SystemPrompt}},
@@ -101,6 +114,115 @@ func NewAgent(wd string, approver func(agent.ApprovalRequest) bool) (*agent.Agen
 		}
 	}
 	return ag, nil
+}
+
+// listMCPToolsTool exposes on-demand schema discovery: given a server name,
+// it prints each tool with its full parameter schema.
+func listMCPToolsTool(reg *mcp.Registry) *agent.ToolHandler {
+	return &agent.ToolHandler{
+		Name:        "mcp_list_tools",
+		Description: "List the tools of one MCP server with their exact parameter schemas. Call this before using an mcp_<server> gateway when you don't know the tool's arguments.",
+		Parameters: map[string]any{
+			"server": map[string]any{"type": "string", "description": "Server name, e.g. godot, playwright, filesystem"},
+		},
+		Required:  []string{"server"},
+		Sensitive: false,
+		Run: func(tc agent.ToolContext, args map[string]any) (string, error) {
+			server, _ := args["server"].(string)
+			if server == "" {
+				return "", fmt.Errorf("server is required")
+			}
+			names, ok := reg.ServerToolNames(server)
+			if !ok {
+				return "", fmt.Errorf("unknown server %q (it may have failed to start; try mcp_status)", server)
+			}
+			var b strings.Builder
+			for _, n := range names {
+				h, ok := reg.LookupTool(server, n)
+				if !ok {
+					continue
+				}
+				schema, _ := json.Marshal(map[string]any{"properties": h.Parameters, "required": h.Required})
+				fmt.Fprintf(&b, "%s %s\n  args: %s\n", n, clip(h.Description, 160), schema)
+			}
+			return b.String(), nil
+		},
+	}
+}
+
+// delegateParallelTool returns a tool that fans a set of runner calls out
+// concurrently (independent sub-tasks, reviews, analyses) and returns all
+// outputs together. Calls run in parallel; the result blocks keep input order.
+func delegateParallelTool(runnerTools map[string]*agent.ToolHandler) *agent.ToolHandler {
+	return &agent.ToolHandler{
+		Name:        "delegate_parallel",
+		Description: "Launch several delegation runners CONCURRENTLY and collect every output. Use when sub-tasks are independent — e.g. implement one piece while another agent reviews a different file, or fan out analysis across modules. Each call is {runner: <runner tool name>, prompt: <complete self-contained instruction>}. Runners are approval-gated individually.",
+		Parameters: map[string]any{
+			"calls": map[string]any{
+				"type":        "array",
+				"description": "2-4 calls to run in parallel",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"runner": map[string]any{"type": "string", "description": "Runner tool name, e.g. claude_run, vibe_run, agy_run, nvidia_run, subq_run"},
+						"prompt": map[string]any{"type": "string", "description": "Complete, self-contained instruction for that delegate"},
+					},
+					"required": []string{"runner", "prompt"},
+				},
+			},
+		},
+		Required:  []string{"calls"},
+		Sensitive: true,
+		Run: func(tc agent.ToolContext, args map[string]any) (string, error) {
+			calls, _ := args["calls"].([]any)
+			if len(calls) == 0 {
+				return "", fmt.Errorf("calls array is required")
+			}
+			type result struct {
+				runner string
+				out    string
+				err    error
+			}
+			results := make([]result, len(calls))
+			var wg sync.WaitGroup
+			for i, raw := range calls {
+				m, _ := raw.(map[string]any)
+				runner, _ := m["runner"].(string)
+				prompt, _ := m["prompt"].(string)
+				h := runnerTools[runner]
+				if h == nil {
+					results[i] = result{runner: runner, err: fmt.Errorf("unknown runner %q", runner)}
+					continue
+				}
+				wg.Add(1)
+				go func(i int, runner string, h *agent.ToolHandler, prompt string) {
+					defer wg.Done()
+					// runners read "prompt" (CLI) or "question" (model); pass both
+					out, err := h.Run(agent.ToolContext{WorkDir: tc.WorkDir, Emit: tc.Emit}, map[string]any{
+						"prompt": prompt, "question": prompt,
+					})
+					results[i] = result{runner: runner, out: out, err: err}
+				}(i, runner, h, prompt)
+			}
+			wg.Wait()
+			var b strings.Builder
+			failed := 0
+			for i, r := range results {
+				fmt.Fprintf(&b, "=== call %d: %s ===\n", i+1, r.runner)
+				switch {
+				case r.err != nil:
+					failed++
+					fmt.Fprintf(&b, "ERROR: %v\n\n", r.err)
+				default:
+					b.WriteString(strings.TrimSpace(r.out) + "\n\n")
+				}
+			}
+			if failed == len(calls) && len(calls) > 0 {
+				return "", fmt.Errorf("all %d parallel calls failed:\n%s", len(calls), b.String())
+			}
+			return strings.TrimSpace(b.String()), nil
+		},
+	}
 }
 
 // buildPlanner resolves the planner from config:
@@ -135,6 +257,18 @@ func buildPlanner(cfg *config.Config) (providers.Planner, error) {
 	return chain, nil
 }
 
+// buildPreplan returns the initial-planner model, or nil when unset.
+func buildPreplan(cfg *config.Config) providers.Planner {
+	p := cfg.Models.Preplan
+	if p.Model == "" || p.BaseURL == "" {
+		return nil
+	}
+	return providers.NewOpenAI(
+		p.Model, p.BaseURL, p.Model, p.Key(),
+		time.Duration(maxInt(60, p.TimeoutSeconds))*time.Second,
+	)
+}
+
 type errConfig string
 
 func (e errConfig) Error() string { return string(e) }
@@ -144,4 +278,13 @@ func maxInt(a, b int) int {
 		return a
 	}
 	return b
+}
+
+// clip shortens s to n runes with an ellipsis marker.
+func clip(s string, n int) string {
+	r := []rune(s)
+	if len(r) <= n {
+		return s
+	}
+	return string(r[:n]) + "…"
 }
