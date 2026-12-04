@@ -6,8 +6,10 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
 
@@ -42,7 +44,18 @@ func main() {
 
 	execMode := flag.String("e", "", "headless: execute a single task and exit")
 	maxSteps := flag.Int("steps", 40, "maximum agent steps")
+	tmuxLoop := flag.String("tmuxloop", "", "unattended: run the prompt headless in a detached tmux session (auto-approve on, survives terminal close)")
 	flag.Parse()
+
+	// Did the caller pass -steps explicitly? -tmuxloop raises the default
+	// budget (a night of loop work needs far more than the interactive 40),
+	// but an explicit -steps always wins.
+	stepsSet := false
+	flag.Visit(func(f *flag.Flag) {
+		if f.Name == "steps" {
+			stepsSet = true
+		}
+	})
 
 	// Kill spawned backends on external termination signals. Inside the TUI
 	// the terminal is in raw mode, so ctrl+c arrives as a key (bubbletea
@@ -58,6 +71,18 @@ func main() {
 	}()
 
 	wd, _ := os.Getwd()
+
+	// -tmuxloop: unattended run inside a detached tmux session. Headless (-e)
+	// with auto-approve forced on via AIH_AUTO_APPROVE_ALL (no config edits),
+	// a large step budget unless -steps was given explicitly, and a live log
+	// in /tmp. The working directory is whatever directory the flag is run in.
+	if *tmuxLoop != "" {
+		if err := startTmuxLoop(*tmuxLoop, *maxSteps, stepsSet); err != nil {
+			fmt.Fprintln(os.Stderr, "tmuxloop:", err)
+			os.Exit(1)
+		}
+		return
+	}
 
 	// TUI mode: live agent, interactive approvals, FRIDAY branding
 	if *execMode == "" {
@@ -129,4 +154,49 @@ func firstLine(s string) string {
 		return s[:120] + "..."
 	}
 	return s
+}
+
+// startTmuxLoop launches the prompt as a headless friday run inside a new
+// detached tmux session, so unattended work survives closing the terminal.
+// Approvals are forced on through the AIH_AUTO_APPROVE_ALL environment
+// override — the user's config.toml is never modified. The prompt is passed
+// to the inner shell through a file, so any quoting in it survives.
+func startTmuxLoop(prompt string, maxSteps int, stepsSet bool) error {
+	if _, err := exec.LookPath("tmux"); err != nil {
+		return fmt.Errorf("tmux not found in PATH (brew install tmux)")
+	}
+	steps := maxSteps
+	if !stepsSet {
+		steps = 200000 // effectively unbounded: a night of loop work
+	}
+	name := "friday-loop-" + time.Now().Format("20060102-150405")
+	promptFile := filepath.Join(os.TempDir(), name+"-prompt.md")
+	if err := os.WriteFile(promptFile, []byte(prompt), 0o600); err != nil {
+		return err
+	}
+	logFile := filepath.Join(os.TempDir(), name+".log")
+	bin, err := os.Executable()
+	if err != nil {
+		return err
+	}
+	inner := fmt.Sprintf(`AIH_AUTO_APPROVE_ALL=1 exec %q -e "$(cat %q)" -steps %d 2>&1 | tee %q`,
+		bin, promptFile, steps, logFile)
+	if out, err := exec.Command("tmux", "new-session", "-d", "-s", name, inner).CombinedOutput(); err != nil {
+		return fmt.Errorf("tmux new-session: %v: %s", err, strings.TrimSpace(string(out)))
+	}
+	fmt.Printf("friday tmuxloop started: %s\n", name)
+	fmt.Printf("  dir:  %s\n", wd())
+	fmt.Printf("  attach:  tmux attach -t %s   (detach: Ctrl+B then D)\n", name)
+	fmt.Printf("  log:     tail -f %s\n", logFile)
+	fmt.Printf("  prompt:  %s\n", promptFile)
+	fmt.Printf("  steps:   %d (auto-approve ON for this session only)\n", steps)
+	return nil
+}
+
+func wd() string {
+	d, err := os.Getwd()
+	if err != nil {
+		return "?"
+	}
+	return d
 }

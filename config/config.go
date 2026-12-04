@@ -182,5 +182,10 @@ func Load() (*Config, error) {
 			return nil, err
 		}
 	}
+	// AIH_AUTO_APPROVE_ALL=1 overrides the config file. Used by -tmuxloop so
+	// unattended sessions never touch (or leave flipped) the user's config.
+	if os.Getenv("AIH_AUTO_APPROVE_ALL") == "1" {
+		c.Safety.AutoApproveAll = true
+	}
 	return &c, nil
 }
