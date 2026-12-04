@@ -105,7 +105,7 @@ func branding() string {
 		}
 		b.WriteString("\n")
 	}
-	b.WriteString(footerStyle.Render("        " + footerText()) + "\n\n")
+	b.WriteString(footerStyle.Render("        "+footerText()) + "\n\n")
 	return b.String()
 }
 
@@ -144,12 +144,12 @@ type Model struct {
 	quitting     bool
 
 	// telemetry
-	tokensIn     int
-	tokensOut    int
-	qwenCalls    int
-	qwenMsTotal  int64
-	mlxUp        bool
-	mlxURL       string
+	tokensIn    int
+	tokensOut   int
+	qwenCalls   int
+	qwenMsTotal int64
+	mlxUp       bool
+	mlxURL      string
 }
 
 // New builds the TUI model with a live agent and an interactive approver.
@@ -319,7 +319,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 				return m, tea.Quit
 			}
 			m.ag.Messages = append(m.ag.Messages, providers.Message{Role: "user", Content: line})
-			m.appendTranscript(userStyle.Render("you: ")+clip(line, maxInt(10, m.clipWidth)) + "\n")
+			m.appendTranscript(userStyle.Render("you: ") + clip(line, maxInt(10, m.clipWidth)) + "\n")
 			m.thinking = true
 			m.input.Blur()
 			m.ag.Emit = func(ev agent.Event) { m.events <- ev }
@@ -375,19 +375,19 @@ func (m *Model) renderEvent(ev agent.Event) {
 		if ev.Tool == "qwen" {
 			m.qwenCalls++
 			var ms int64
-				switch v := ev.Args["ms"].(type) {
-				case int:
-					ms = int64(v)
-				case int64:
-					ms = v
-				case float64:
-					ms = int64(v)
-				}
-				m.qwenMsTotal += ms
+			switch v := ev.Args["ms"].(type) {
+			case int:
+				ms = int64(v)
+			case int64:
+				ms = v
+			case float64:
+				ms = int64(v)
+			}
+			m.qwenMsTotal += ms
 		} else {
 			m.tokensIn += in
 			m.tokensOut += out
-			}
+		}
 	}
 }
 
@@ -446,14 +446,14 @@ func (m Model) View() string {
 	if m.mlxUp {
 		dot = "●"
 	}
-	statusLeft := "friday ▸ mistral-large ▸ qwen " + dot
+	statusLeft := "friday ▸ " + m.ag.Planner.Name() + " ▸ editor " + dot
 	if m.pending != nil {
 		statusLeft = askStyle.Render("🔑 approval needed: y / n")
 	} else if m.thinking {
 		statusLeft = thinkStyle.Render("⏳ thinking…")
 	}
 	footer := footerStyle.Render(footerText())
-	status := statusStyle.Render(" " + statusLeft) +
+	status := statusStyle.Render(" "+statusLeft) +
 		strings.Repeat(" ", maxInt(1, m.width-lipgloss.Width(statusLeft)-lipgloss.Width(footer)-2)) +
 		footer
 
@@ -468,6 +468,7 @@ func (m Model) View() string {
 func (m Model) sideLines() []string {
 	lines := []string{
 		fmt.Sprintf("Tool calls:  %d", m.toolCalls),
+		fmt.Sprintf("Tools avail: %d", len(m.ag.Tools)),
 		fmt.Sprintf("Jev calls:   %d", m.jevCalls),
 		fmt.Sprintf("Editor calls:%d", m.editorCalls),
 		"",
@@ -540,17 +541,17 @@ func wrap(s string, n int) string {
 		line := ""
 		for _, word := range strings.Fields(para) {
 			switch {
-				case line == "":
-					line = word
-				case len([]rune(line))+1+len([]rune(word)) <= n:
-					line += " " + word
-				default:
-					out = append(out, line)
-					line = word
-				}
+			case line == "":
+				line = word
+			case len([]rune(line))+1+len([]rune(word)) <= n:
+				line += " " + word
+			default:
+				out = append(out, line)
+				line = word
 			}
-			out = append(out, line)
 		}
+		out = append(out, line)
+	}
 	return strings.Join(out, "\n")
 }
 
@@ -601,5 +602,7 @@ func Run() error {
 	}
 	p := tea.NewProgram(model, tea.WithAltScreen())
 	_, err = p.Run()
+	// every exit path releases spawned backends (GPU) and MCP servers
+	model.ag.Shutdown()
 	return err
 }

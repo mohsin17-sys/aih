@@ -7,10 +7,11 @@ import (
 	"aiharness/internal/providers"
 )
 
-// GenerateEditTool delegates large content generation to the local Qwen editor.
-func GenerateEditTool(mlx *providers.MLX) *ToolHandler {
+// GenerateEditTool delegates large content generation to the configured
+// editor model (local Qwen on MLX, or any OpenAI-compatible endpoint).
+func GenerateEditTool(ed providers.Editor) *ToolHandler {
 	return &ToolHandler{
-		Name: "generate_edit",
+		Name:        "generate_edit",
 		Description: "Generate a complete file body using the local editor model (Qwen on MLX). Use for files longer than ~200 lines or when a large edit is needed. Provide a precise specification referencing real APIs/signatures. Returns the generated content; the caller must then save it with write_file.",
 		Parameters: map[string]any{
 			"file_path": map[string]any{"type": "string", "description": "Path of the file being generated"},
@@ -25,7 +26,7 @@ func GenerateEditTool(mlx *providers.MLX) *ToolHandler {
 			system := fmt.Sprintf(`You are a code editor. Generate the COMPLETE contents of %s.
 Output ONLY the file contents — no markdown fences, no commentary, no explanations.
 Follow the specification exactly. Use only APIs that appear in the specification.`, path)
-			res, err := mlx.CompleteWithUsage(system, spec)
+			res, err := ed.CompleteWithUsage(system, spec)
 			if err != nil {
 				return "", err
 			}

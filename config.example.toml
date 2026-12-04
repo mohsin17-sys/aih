@@ -1,38 +1,180 @@
-# FRIDAY configuration
+# FRIDAY configuration — full annotated example.
 # Copy to: ~/.config/aih/config.toml
 # All sections are optional; missing values fall back to safe defaults.
 
-[planner]
-# The Mistral model that plans and drives tool calls.
-provider = "mistral"
-model = "mistral-large-latest"
+# ---- Models -----------------------------------------------------------------
+# Any OpenAI-compatible endpoint works: Ollama, SubQ, NVIDIA NIM, mlx-lm, ...
+# base_url MUST include the /v1 suffix.
 
-[editor]
-# Local Qwen model served by mlx-lm (optional).
-# NOTE: base_url MUST include the /v1 suffix — FRIDAY appends
-#       /chat/completions and /models to this base.
-#       Example: "http://192.168.1.50:8080/v1"
-provider = "mlx"
-base_url = "http://127.0.0.1:8080/v1"
-model = "mlx-community/Qwen2.5-Coder-14B-Instruct-4bit"
+[models.main]
+provider = "ollama"                            # label shown in the status bar
+base_url = "http://127.0.0.1:11434/v1"         # local Ollama
+model = "gpt-oss-friday:latest"
+timeout_seconds = 600                          # cold model load can be slow
 
+[models.fallback]
+provider = "subq"
+base_url = "https://api.subq.ai/v1"
+model = "subq-savant-1.4"
+api_key_file = "~/.config/opencode/subq.key"   # ~ expanded; inline api_key also works
+timeout_seconds = 600
+
+[models.editor]
+# Menial/large generation runs on the Fedora PC (6GB VRAM + 48GB RAM, Ollama).
+provider = "fedora"
+base_url = "http://10.0.0.103:11434/v1"
+model = "qwen-coder-friday:latest"
+timeout_seconds = 600
+
+# ---- Local backends (GPU lifecycle) -----------------------------------------
+# friday spawns these on launch and KILLS them on every exit path (normal
+# quit, ctrl+c, SIGTERM, SIGHUP, panic) so the GPU frees up for gaming.
+# release_on_exit also applies to MCP server processes.
+
+[backends]
+enabled = true
+release_on_exit = true
+# `friday mcp-serve`: stop GPU backends after this many idle minutes
+idle_release_minutes = 5
+
+[[backends.services]]
+name = "ollama"
+command = "ollama"
+args = ["serve"]
+env = { OLLAMA_MODELS = "/Volumes/Development/ollama_models", OLLAMA_CONTEXT_LENGTH = "8192", OLLAMA_KV_CACHE_TYPE = "q8_0" }
+port = 11434                                   # readiness probe
+log_file = "/tmp/friday-ollama.log"            # if ollama is already running, friday uses it and does not kill it
+
+# ---- Delegation runners -----------------------------------------------------
+# CLI runners spawn an external agent binary ({prompt} substituted) and are
+# approval-gated (Sensitive) because delegates can edit files.
+# Model runners are one raw completion — cheap second opinions, not gated.
+
+[runners.claude_run]
+enabled = true
+command = "/Users/personalaccount/.local/bin/claude"
+args = ["-p", "{prompt}"]
+timeout_seconds = 900
+
+[runners.vibe_run]
+enabled = true
+command = "/Users/personalaccount/.local/bin/vibe"
+args = ["-p", "{prompt}"]
+timeout_seconds = 900
+
+[runners.agy_run]
+enabled = true
+command = "/Users/personalaccount/.local/bin/agy"
+args = ["-p", "{prompt}"]
+timeout_seconds = 600
+
+[runners.fedora_run]
+enabled = true
+model = "qwen3:4b-instruct"
+base_url = "http://10.0.0.103:11434/v1"
+timeout_seconds = 300
+
+[runners.nvidia_run]
+enabled = true
+model = "moonshotai/kimi-k3.1-pro"
+base_url = "https://integrate.api.nvidia.com/v1"
+api_key_file = "~/.config/opencode/nvidia.key"
+timeout_seconds = 300
+
+[runners.subq_run]
+enabled = true
+model = "subq-savant-1.4"
+base_url = "https://api.subq.ai/v1"
+api_key_file = "~/.config/opencode/subq.key"
+timeout_seconds = 600
+
+# ---- Jev routing orchestrator (optional) ------------------------------------
 [jev]
-# Routing orchestrator. If you don't run one, leave false —
-# everything works without it.
 enabled = false
 
+# ---- Safety (headless -e mode only; the TUI always asks) ---------------------
 [safety]
-# Headless mode (-e) only. In the interactive TUI you approve
-# everything live; these decide what runs WITHOUT a human present.
-# Keep both false unless you trust the task completely.
 auto_approve_write = false
 auto_approve_shell = false
 max_cost_usd = 5.0
 
-[mcp]
-# Reserved for MCP server integrations.
-[mcp.servers]
+# ---- MCP servers -------------------------------------------------------------
+# Each discovered tool surfaces as mcp_<server>_<tool>. approve = true means
+# every call needs y/n in the TUI. A server that fails to start never blocks
+# the launch — check the mcp_status tool or /tmp/friday-mcp-<name>.log.
 
+[mcp.servers.axon]
+enabled = true
+command = "/Users/personalaccount/.local/bin/axon"
+args = ["mcp-serve"]
+timeout_seconds = 300
+
+[mcp.servers.mempalace]
+enabled = true
+command = "/Volumes/Development/mcp-tools/.venv/bin/python3"
+args = ["-u", "-m", "mempalace.mcp_server"]
+env = { MEMPALACE_MCP_IDLE_HOURS = "0" }
+timeout_seconds = 120
+
+[mcp.servers.docker]
+enabled = true
+command = "/Volumes/Development/mcp-tools/.venv/bin/python3"
+args = ["-u", "/Volumes/Development/mcp-tools/.venv/bin/mcp-server-docker"]
+env = { DOCKER_HOST = "unix:///Users/personalaccount/.colima/default/docker.sock" }
+timeout_seconds = 120
+
+[mcp.servers.sequential_thinking]
+enabled = true
+approve = false                      # pure reasoning, no side effects
+command = "/opt/homebrew/bin/node"
+args = ["/Users/personalaccount/.npm-global/lib/node_modules/@modelcontextprotocol/server-sequential-thinking/dist/index.js"]
+timeout_seconds = 120
+
+[mcp.servers.filesystem]
+enabled = true
+command = "/opt/homebrew/bin/node"
+args = ["/Users/personalaccount/.npm-global/lib/node_modules/@modelcontextprotocol/server-filesystem/dist/index.js", "/Users/personalaccount", "/Volumes/Development"]
+timeout_seconds = 120
+
+[mcp.servers.playwright]
+enabled = true
+command = "/opt/homebrew/bin/node"
+args = ["/Users/personalaccount/.npm-global/lib/node_modules/@playwright/mcp/cli.js"]
+timeout_seconds = 600
+
+[mcp.servers.laya]
+enabled = true
+command = "/Users/personalaccount/.local/bin/laya-mcp-server"
+env = { LAYA_BASE_URL = "http://127.0.0.1:8031" }
+timeout_seconds = 120
+
+[mcp.servers.laya_proto]
+enabled = true
+command = "/Users/personalaccount/.local/share/uv/tools/laya/bin/python"
+args = ["/Users/personalaccount/.local/share/laya-proto/server_structured_proto.py"]
+env = { LAYA_BASE_URL = "http://127.0.0.1:8031" }
+timeout_seconds = 120
+
+[mcp.servers.obsidian]
+enabled = true
+command = "npx"
+args = ["-y", "obsidian-mcp-server"]
+env = { OBSIDIAN_API_KEY = "REPLACE_OR_MOVE_TO_KEY_FILE", OBSIDIAN_BASE_URL = "https://127.0.0.1:27124", OBSIDIAN_VERIFY_SSL = "false" }
+timeout_seconds = 120
+
+[mcp.servers.blender]
+enabled = true                      # needs Blender running with the addon port open
+command = "python3"
+args = ["/Users/personalaccount/Projects/blender-mcp/server.py"]
+env = { BLENDER_MCP_PORT = "9876" }
+timeout_seconds = 120
+
+[mcp.servers.godot]
+enabled = true
+command = "/Users/personalaccount/.local/bin/godot-ai"
+args = ["--transport", "stdio"]
+timeout_seconds = 120
+
+# ---- UI ----------------------------------------------------------------------
 [ui]
-# Reserved for theme selection.
 theme = "default"

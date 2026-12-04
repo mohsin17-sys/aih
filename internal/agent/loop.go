@@ -12,18 +12,26 @@ const SystemPrompt = `You are AIH, an autonomous coding agent working in a real 
 You operate through tool calls only — never describe changes, execute them.
 Rules:
 - read_file before writing or discussing any file; never guess file contents
+- use the built-in read_file, list_dir, write_file for files in the working directory (relative paths)
+- mcp_* tools take paths relative to their own server roots, NOT the working directory; prefer them only for what built-ins cannot do (docker, browser, devices, memory)
+- mcp_* and runner tools appear and disappear with the config; if a call fails with unknown tool, call mcp_status or pick another tool — never invent tool names
 - for large file bodies (>200 lines), call generate_edit to produce content, then write_file to save it
 - before run_command with side effects, call jev_route and include its decision
 - work incrementally; after each step, verify with read_file or run_command
 - when the task is complete, reply with a short summary and no tool calls`
 
 type Agent struct {
-	Planner  *providers.Mistral
+	Planner  providers.Planner
 	Tools    map[string]*ToolHandler
 	Approve  Approver
 	WorkDir  string
 	Messages []providers.Message
 	Events   []Event
+
+	// Shutdown, when non-nil, releases every spawned backend (local model
+	// servers, MCP server processes). It must be safe to call more than
+	// once and is invoked on every exit path (normal quit, signals).
+	Shutdown func()
 
 	// Emit, when non-nil, is called for every event as it happens
 	// (in addition to appending to Events). The TUI uses this to
@@ -44,11 +52,11 @@ func (a *Agent) record(ev Event) {
 }
 
 type Event struct {
-	Type    string `json:"type"`
-	Tool    string `json:"tool,omitempty"`
+	Type    string         `json:"type"`
+	Tool    string         `json:"tool,omitempty"`
 	Args    map[string]any `json:"args,omitempty"`
-	Result  string `json:"result,omitempty"`
-	Content string `json:"content,omitempty"`
+	Result  string         `json:"result,omitempty"`
+	Content string         `json:"content,omitempty"`
 }
 
 func (a *Agent) Step(ctx context.Context) (done bool, err error) {
@@ -63,7 +71,8 @@ func (a *Agent) Step(ctx context.Context) (done bool, err error) {
 	a.TokensIn += res.Usage.PromptTokens
 	a.TokensOut += res.Usage.CompletionTokens
 	a.record(Event{Type: "usage", Tool: "planner", Args: map[string]any{
-		"in": res.Usage.PromptTokens, "out": res.Usage.CompletionTokens}})
+		"in": res.Usage.PromptTokens, "out": res.Usage.CompletionTokens,
+		"planner": res.Via}})
 	a.Messages = append(a.Messages, res.Messages...)
 
 	assistantMsg := res.Messages[0]

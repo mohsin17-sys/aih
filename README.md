@@ -28,7 +28,10 @@ FRIDAY reads, writes, and edits files in a real repository, runs shell commands,
 - **Autonomous coding tasks**: "summarize this repo", "draft a config file", "fix the failing test" — FRIDAY plans multi-step work with tool calls and executes it.
 - **File operations**: read, list, and write files (every write requires your approval).
 - **Shell commands**: runs commands with a 30-second timeout; read-only commands (like `df -h` or `git status`) run freely, destructive ones are refused outright, everything in between asks first.
-- **Local LLM offload**: large file generation (>200 lines) is delegated to a Qwen model running on your own hardware via [mlx-lm](https://github.com/ml-explore/mlx-examples), keeping API costs down.
+- **Pluggable models**: the planner, fallback, and editor roles all speak the OpenAI-compatible protocol — point them at Ollama, SubQ, NVIDIA NIM, mlx-lm, or anything else. When the local model is unreachable, the fallback takes over automatically.
+- **MCP tools**: any Model Context Protocol server configured in `[mcp.servers]` is discovered at launch and surfaced as `mcp_<server>_<tool>` — filesystem, docker, playwright, godot, you name it.
+- **Delegation runners**: hand a self-contained sub-task to another agent CLI (`claude_run`, `vibe_run`, `agy_run`) or ask a raw remote model (`nvidia_run`, `subq_run`) for a second opinion.
+- **GPU releases when you quit**: locally spawned model servers (e.g. `ollama serve`) are torn down on every exit path — normal quit, ctrl+C, SIGTERM, SIGHUP, panic — so the GPU is free for gaming the moment FRIDAY closes.
 - **Full audit trail**: every session is written to a `.aih/sessions/*.jsonl` file — every tool call, every result, every approval.
 
 ## How it works
@@ -58,8 +61,8 @@ FRIDAY reads, writes, and edits files in a real repository, runs shell commands,
 ## Requirements
 
 - **Go 1.22+** (builds the binary)
-- **A Mistral API key** (free tier works) — [console.mistral.ai](https://console.mistral.ai)
-- **Optional**: a Mac with Apple Silicon running [mlx-lm](https://github.com/ml-explore/mlx-examples) for the local Qwen editor model. Without it, FRIDAY still works — the planner just writes files directly.
+- **A planner model**: any OpenAI-compatible endpoint. The shipped default is a local `gpt-oss:20b` via [Ollama](https://ollama.com) with `subq-savant-1.4` as the online fallback — a Mistral key still works via the legacy `[planner]` section.
+- **Optional**: local backend services (Ollama, an mlx-lm server). FRIDAY can spawn and tear them down itself — see `[backends]` below.
 - **Optional**: a Jev orchestrator endpoint for routing decisions. Without it, `jev_route` is disabled and everything still functions.
 
 ## Installation
@@ -69,13 +72,13 @@ FRIDAY reads, writes, and edits files in a real repository, runs shell commands,
 git clone https://github.com/mohsin17-sys/aih.git
 cd aih
 
-# 2. build (installs the binary as ~/bin/friday)
-mkdir -p ~/bin
-go build -o ~/bin/friday ./cmd/aih
+# 2. build (installs the binary as ~/.local/bin/friday)
+mkdir -p ~/.local/bin
+go build -o ~/.local/bin/friday ./cmd/aih
 
-# 3. make sure ~/bin is on your PATH (one-time setup)
-echo 'export PATH="/home/mo/bin:/home/mo/bin:/home/mo/bin:/home/mo/bin:/home/mo/bin:/home/mo/.local/bin:/home/mo/bin:/usr/local/bin:/usr/bin"' >> ~/.bashrc   # or ~/.zshrc
-source ~/.bashrc
+# 3. make sure ~/.local/bin is on your PATH (one-time setup)
+echo 'export PATH="$HOME/.local/bin:$PATH"' >> ~/.zshrc   # or ~/.bashrc
+source ~/.zshrc
 
 # 4. verify
 friday --help
@@ -95,15 +98,35 @@ cp config.example.toml ~/.config/aih/config.toml
 The file looks like this (see the example file for every option explained):
 
 ```
-[planner]
-model = "mistral-large-latest"     # the cloud model that plans
+[models.main]                                  # the model that plans and drives tool calls
+provider = "ollama"
+base_url = "http://127.0.0.1:11434/v1"
+model = "gpt-oss:20b"
 
-[editor]
-base_url = "http://192.168.1.50:8080/v1"   # your mlx-lm server
-model = "mlx-community/Qwen2.5-Coder-14B-Instruct-4bit"
+[models.fallback]                              # used when main is unreachable
+provider = "subq"
+base_url = "https://api.subq.ai/v1"
+model = "subq-savant-1.4"
+api_key_file = "~/.config/opencode/subq.key"
+
+[models.editor]                                # menial/large generation — offloaded to another box on the LAN
+provider = "fedora"
+base_url = "http://10.0.0.103:11434/v1"
+model = "qwen-coder-friday:latest"
+timeout_seconds = 600
+
+[backends]                                     # local servers friday owns
+enabled = true
+release_on_exit = true
+
+[[backends.services]]
+name = "ollama"
+command = "ollama"
+args = ["serve"]
+port = 11434
 
 [jev]
-enabled = false                    # true if you run a Jev orchestrator
+enabled = false                                # true if you run a Jev orchestrator
 
 [safety]
 auto_approve_write = false         # headless mode only (see below)
@@ -111,15 +134,38 @@ auto_approve_shell = false
 max_cost_usd = 5.0
 ```
 
-**Warning — important convention:** `editor.base_url` must include the `/v1`
-suffix (e.g. `http://host:8080/v1`, not `http://host:8080`). FRIDAY appends
-paths like `/chat/completions` and `/models` to this base.
+**Warning — important convention:** every `base_url` must include the `/v1`
+suffix (e.g. `http://127.0.0.1:11434/v1`, not `http://127.0.0.1:11434`).
+FRIDAY appends paths like `/chat/completions` and `/models` to this base.
 
-Your Mistral API key comes from the environment:
+API keys come from `api_key_file` (a path, `~` expanded) or inline via
+`api_key`. The legacy `[planner]` section (provider `mistral`, key in
+`MISTRAL_API_KEY`) still works when `[models.main]` is absent.
 
-```
-export MISTRAL_API_KEY="..."       # add to ~/.bashrc / ~/.zshrc
-```
+### Local backends and GPU release
+
+Anything under `[[backends.services]]` is spawned as its own process group
+when FRIDAY starts and killed on **every** exit path: normal quit, ctrl+C,
+`kill` (SIGTERM/SIGHUP), and panics. When `release_on_exit = true`, quitting
+FRIDAY frees the GPU — safe to close it and launch a game. If the port is
+already served by something else, FRIDAY uses it and leaves it alone.
+
+### MCP servers
+
+Each server in `[mcp.servers]` is started over stdio at launch; its tools
+appear as `mcp_<server>_<tool>` in the agent's toolset. `approve = true`
+(the default) requires a y/n per call; `enabled = false` skips the server.
+A server that fails to start never blocks the launch — ask the agent to
+call `mcp_status`, or read `/tmp/friday-mcp-<name>.log`.
+
+### Delegation runners
+
+`[runners.*]` entries become tools:
+
+| kind | config | behavior |
+|---|---|---|
+| CLI | `command` + `args` (`{prompt}` substituted) | spawns the external agent (`claude -p …`, `vibe -p …`, `agy -p …`), returns its output; **approval-gated** |
+| model | `model` + `base_url` + key | one raw completion (no tools/filesystem); not gated |
 
 ## Usage
 
@@ -168,11 +214,11 @@ in their answer.
 
 The right side of the TUI shows live session stats:
 
-- **Tool / Jev / Editor calls, Files changed** — activity counters
-- **Tokens in / out** — Mistral planner usage for this session
-- **Qwen calls / avg** — local model invocations and mean latency
+- **Tool / Jev / Editor calls, Tools avail, Files changed** — activity counters
+- **Tokens in / out** — planner usage for this session (the status bar shows which planner answered: `gpt-oss:20b` or the fallback)
+- **Qwen calls / avg** — editor model invocations and mean latency
 - **Cost** — set `FRIDAY_PRICE_MTOK=2.0` (dollars per million tokens) before launch to see estimated spend
-- **qwen up/down indicator** — health of your local MLX server, re-checked every 15 seconds
+- **editor dot** — health of your local editor server, re-checked every 15 seconds
 
 ## Branding
 
@@ -210,14 +256,18 @@ go build ./...
 
 | Path | Purpose |
 |---|---|
-| `cmd/aih/main.go` | entry point, TUI/headless dispatch, session logging |
-| `internal/app/app.go` | constructs the agent (tools, config, approvals) |
+| `cmd/aih/main.go` | entry point, TUI/headless dispatch, session logging, signal-safe shutdown |
+| `internal/app/app.go` | constructs the agent (planner chain, tools, MCP, backends, approvals) |
 | `internal/agent/loop.go` | the agent loop, event stream, approval gate |
 | `internal/agent/shell.go` | command execution: tiers, timeout, truncation |
-| `internal/agent/editor.go` | generate_edit -> local Qwen offload |
+| `internal/agent/editor.go` | generate_edit -> local editor offload |
 | `internal/agent/jevtool.go` | jev_route routing consultation |
-| `internal/providers/mistral.go` | planner API client (usage-aware) |
-| `internal/providers/mlx.go` | local model client (usage + latency + health) |
+| `internal/providers/planner.go` | Planner interface, OpenAI-compatible client, fallback Chain |
+| `internal/providers/mistral.go` | legacy Mistral planner client (usage-aware) |
+| `internal/providers/mlx.go` | legacy mlx-lm client (usage + latency + health) |
+| `internal/backends/backends.go` | local model server lifecycle: spawn, health, teardown (GPU release) |
+| `internal/mcp/mcp.go` | MCP stdio client: initialize, tools/list, tools/call, teardown |
+| `internal/runners/runners.go` | delegation runners (claude_run, vibe_run, agy_run, nvidia_run, subq_run) |
 | `internal/tui/` | the terminal UI |
 | `config/config.go` | config loading (`~/.config/aih/config.toml`) |
 

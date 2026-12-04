@@ -50,11 +50,16 @@ func NewMistral(model string) *Mistral {
 
 type ChatResult struct {
 	Messages []Message
-	Usage    struct {
+	// Via names the planner that produced this result (set by Chain).
+	Via   string
+	Usage struct {
 		PromptTokens     int `json:"prompt_tokens"`
 		CompletionTokens int `json:"completion_tokens"`
 	}
 }
+
+// Name implements Planner.
+func (m *Mistral) Name() string { return m.Model }
 
 func (m *Mistral) Chat(msgs []Message, tools []Tool) (*ChatResult, error) {
 	payload := map[string]any{"model": m.Model, "messages": msgs}

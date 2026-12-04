@@ -74,7 +74,7 @@ func isHardBlocked(cmdStr string) bool {
 
 func RunCommandTool() *ToolHandler {
 	return &ToolHandler{
-		Name: "run_command",
+		Name:        "run_command",
 		Description: "Run a shell command in the working directory (30s timeout). Returns exit code, duration, and combined output truncated to the first 40 lines. Read-only commands (ls, cat, df, git status, ...) run without approval; all others require user approval; destructive patterns are always refused.",
 		Parameters: map[string]any{
 			"command": map[string]any{"type": "string", "description": "The shell command to run"},

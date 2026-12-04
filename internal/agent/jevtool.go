@@ -10,7 +10,7 @@ import (
 
 func JevRouteTool() *ToolHandler {
 	return &ToolHandler{
-		Name: "jev_route",
+		Name:        "jev_route",
 		Description: "Consult the Jev orchestrator on which MCP tool should handle a task. Returns the selected tool, confidence, and probability distribution. Call this BEFORE run_command for external actions (docker, github, scraping, storage) and record the decision.",
 		Parameters: map[string]any{
 			"query": map[string]any{"type": "string", "description": "Natural-language description of the task"},

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -85,9 +86,12 @@ func (m *MLX) Complete(system, user string) (string, error) {
 }
 
 // Healthy pings the server's /v1/models endpoint (mlx-lm serves this).
+// base_url is stored with a /v1 suffix, so trim it before appending.
 func (m *MLX) Healthy() bool {
+	base := strings.TrimSuffix(m.BaseURL, "/")
+	base = strings.TrimSuffix(base, "/v1")
 	client := &http.Client{Timeout: 2 * time.Second}
-	resp, err := client.Get(m.BaseURL + "/v1/models")
+	resp, err := client.Get(base + "/v1/models")
 	if err != nil {
 		return false
 	}
