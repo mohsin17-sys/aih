@@ -135,7 +135,9 @@ type Model struct {
 
 	thinking     bool
 	bannerShown  bool
-	jevCalls     int
+	layaCalls    int
+	mcpCalls     int
+	runnerCalls  int
 	editorCalls  int
 	toolCalls    int
 	filesChanged []string
@@ -150,6 +152,9 @@ type Model struct {
 	qwenMsTotal int64
 	mlxUp       bool
 	mlxURL      string
+	// per-model token usage, insertion-ordered for the side panel
+	tokByModel map[string][2]int
+	tokOrder   []string
 }
 
 // New builds the TUI model with a live agent and an interactive approver.
@@ -338,9 +343,21 @@ func (m *Model) renderEvent(ev agent.Event) {
 	switch ev.Type {
 	case "tool_call":
 		m.toolCalls++
+		switch {
+		case ev.Tool == "jev_route" || strings.HasPrefix(ev.Tool, "mcp_laya"):
+			m.layaCalls++
+		case strings.HasPrefix(ev.Tool, "mcp_"):
+			m.mcpCalls++
+		case ev.Tool == "delegate_parallel":
+			if calls, ok := ev.Args["calls"].([]any); ok {
+				m.runnerCalls += len(calls)
+			} else {
+				m.runnerCalls++
+			}
+		case strings.HasSuffix(ev.Tool, "_run"):
+			m.runnerCalls++
+		}
 		switch ev.Tool {
-		case "jev_route":
-			m.jevCalls++
 		case "generate_edit":
 			m.editorCalls++
 		case "write_file":
@@ -372,6 +389,22 @@ func (m *Model) renderEvent(ev agent.Event) {
 	case "usage":
 		in, _ := ev.Args["in"].(int)
 		out, _ := ev.Args["out"].(int)
+		// which model produced this usage?
+		model, _ := ev.Args["model"].(string)
+		if model == "" {
+			model, _ = ev.Args["planner"].(string)
+		}
+		if model == "" {
+			switch ev.Tool {
+			case "qwen":
+				model = "editor"
+			case "planner", "preplan":
+				model = ev.Tool
+			default:
+				model = ev.Tool
+			}
+		}
+		m.addModelTokens(model, in, out)
 		if ev.Tool == "qwen" {
 			m.qwenCalls++
 			var ms int64
@@ -389,6 +422,18 @@ func (m *Model) renderEvent(ev agent.Event) {
 			m.tokensOut += out
 		}
 	}
+}
+
+// addModelTokens accumulates per-model token usage for the side panel.
+func (m *Model) addModelTokens(model string, in, out int) {
+	if m.tokByModel == nil {
+		m.tokByModel = map[string][2]int{}
+	}
+	t, ok := m.tokByModel[model]
+	if !ok {
+		m.tokOrder = append(m.tokOrder, model)
+	}
+	m.tokByModel[model] = [2]int{t[0] + in, t[1] + out}
 }
 
 // appendTranscript adds styled content and refreshes the viewport.
@@ -468,18 +513,29 @@ func (m Model) View() string {
 func (m Model) sideLines() []string {
 	lines := []string{
 		fmt.Sprintf("Tool calls:  %d", m.toolCalls),
-		fmt.Sprintf("Tools avail: %d", len(m.ag.Tools)),
-		fmt.Sprintf("Jev calls:   %d", m.jevCalls),
+		fmt.Sprintf("MCP calls:   %d", m.mcpCalls),
+		fmt.Sprintf("Delegations: %d", m.runnerCalls),
+		fmt.Sprintf("Laya calls:  %d", m.layaCalls),
 		fmt.Sprintf("Editor calls:%d", m.editorCalls),
 		"",
 		fmt.Sprintf("Files changed: %d", len(m.filesChanged)),
 		"",
 		fmt.Sprintf("Tokens in:  %s", human(m.tokensIn)),
 		fmt.Sprintf("Tokens out: %s", human(m.tokensOut)),
-		fmt.Sprintf("Qwen calls: %d", m.qwenCalls),
-		fmt.Sprintf("Qwen avg:   %s", avgMs(m.qwenMsTotal, m.qwenCalls)),
-		fmt.Sprintf("Cost:       %s", costStr(m.tokensIn, m.tokensOut)),
 	}
+	// per-model usage: local main, online preplan/fallback, editor, runners
+	if len(m.tokOrder) > 0 {
+		lines = append(lines, "By model:")
+		for _, name := range m.tokOrder {
+			t := m.tokByModel[name]
+			lines = append(lines, fmt.Sprintf("  %s %s/%s",
+				clip(name, sidePanelWidth-14), human(t[0]), human(t[1])))
+		}
+	}
+	lines = append(lines,
+		fmt.Sprintf("Editor avg: %s", avgMs(m.qwenMsTotal, m.qwenCalls)),
+		fmt.Sprintf("Cost:       %s", costStr(m.tokensIn, m.tokensOut)),
+	)
 	for _, f := range m.filesChanged {
 		lines = append(lines, "  "+clip(f, sidePanelWidth-4))
 	}

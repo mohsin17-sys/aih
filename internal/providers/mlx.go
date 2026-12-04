@@ -85,6 +85,9 @@ func (m *MLX) Complete(system, user string) (string, error) {
 	return r.Content, nil
 }
 
+// Name implements the Editor interface.
+func (m *MLX) Name() string { return m.Model }
+
 // Healthy pings the server's /v1/models endpoint (mlx-lm serves this).
 // base_url is stored with a /v1 suffix, so trim it before appending.
 func (m *MLX) Healthy() bool {

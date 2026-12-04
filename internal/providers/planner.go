@@ -21,6 +21,8 @@ type Planner interface {
 type Editor interface {
 	CompleteWithUsage(system, user string) (*MLXResult, error)
 	Complete(system, user string) (string, error)
+	// Name identifies the model in telemetry events.
+	Name() string
 }
 
 // OpenAI is a client for any OpenAI-compatible /chat/completions endpoint:

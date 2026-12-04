@@ -31,12 +31,13 @@ Follow the specification exactly. Use only APIs that appear in the specification
 				return "", err
 			}
 
-			// stream Qwen telemetry into the event log
+			// stream editor telemetry into the event log
 			if tc.Emit != nil {
 				tc.Emit(Event{Type: "usage", Tool: "qwen", Args: map[string]any{
-					"in":  res.PromptTokens,
-					"out": res.CompletionToken,
-					"ms":  res.Duration.Milliseconds(),
+					"in":    res.PromptTokens,
+					"out":   res.CompletionToken,
+					"ms":    res.Duration.Milliseconds(),
+					"model": ed.Name(),
 				}})
 			}
 

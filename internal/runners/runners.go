@@ -118,7 +118,7 @@ func modelTool(name string, rc config.RunnerCfg) *agent.ToolHandler {
 			}
 			if tc.Emit != nil {
 				tc.Emit(agent.Event{Type: "usage", Tool: name, Args: map[string]any{
-					"in": res.PromptTokens, "out": res.CompletionToken}})
+					"in": res.PromptTokens, "out": res.CompletionToken, "model": rc.Model}})
 			}
 			return strings.TrimSpace(res.Content), nil
 		},
