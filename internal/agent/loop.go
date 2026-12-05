@@ -73,6 +73,12 @@ type Event struct {
 }
 
 func (a *Agent) Step(ctx context.Context) (done bool, err error) {
+	// Cooperative deadline check: an iteration cap (AIH_ITERATION_MINUTES in
+	// headless mode) ends the run between steps without killing the process,
+	// so shutdown hooks still release backends cleanly.
+	if err := ctx.Err(); err != nil {
+		return false, fmt.Errorf("iteration cap reached: %v", err)
+	}
 	var tools []providers.Tool
 	for _, t := range a.Tools {
 		tools = append(tools, t.Definition())
