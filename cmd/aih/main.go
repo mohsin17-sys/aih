@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -45,6 +46,7 @@ func main() {
 	execMode := flag.String("e", "", "headless: execute a single task and exit")
 	maxSteps := flag.Int("steps", 40, "maximum agent steps")
 	tmuxLoop := flag.String("tmuxloop", "", "unattended: run the prompt headless in a detached tmux session (auto-approve on, survives terminal close)")
+	until := flag.String("until", "", "with -tmuxloop: keep re-running the prompt in fresh sessions until this file (relative to the launch dir) exists — e.g. state/MORNING_REPORT.md")
 	flag.Parse()
 
 	// Did the caller pass -steps explicitly? -tmuxloop raises the default
@@ -56,6 +58,26 @@ func main() {
 			stepsSet = true
 		}
 	})
+
+	// Go's flag package consumes the token after -tmuxloop as its value, so
+	// `friday -tmuxloop -until X "prompt"` parses as tmuxLoop="-until".
+	// Re-associate so both flag orders work.
+	if strings.HasPrefix(*tmuxLoop, "-") {
+		name := strings.TrimPrefix(*tmuxLoop, "-")
+		rest := flag.Args()
+		if name == "until" || name == "steps" {
+			if len(rest) >= 1 {
+				if name == "until" {
+					*until = rest[0]
+				} else if n, err := strconv.Atoi(rest[0]); err == nil {
+					*maxSteps = n
+					stepsSet = true
+				}
+				rest = rest[1:]
+			}
+			*tmuxLoop = strings.Join(rest, " ")
+		}
+	}
 
 	// Kill spawned backends on external termination signals. Inside the TUI
 	// the terminal is in raw mode, so ctrl+c arrives as a key (bubbletea
@@ -77,7 +99,7 @@ func main() {
 	// a large step budget unless -steps was given explicitly, and a live log
 	// in /tmp. The working directory is whatever directory the flag is run in.
 	if *tmuxLoop != "" {
-		if err := startTmuxLoop(*tmuxLoop, *maxSteps, stepsSet); err != nil {
+		if err := startTmuxLoop(*tmuxLoop, *maxSteps, stepsSet, *until); err != nil {
 			fmt.Fprintln(os.Stderr, "tmuxloop:", err)
 			os.Exit(1)
 		}
@@ -161,7 +183,12 @@ func firstLine(s string) string {
 // Approvals are forced on through the AIH_AUTO_APPROVE_ALL environment
 // override — the user's config.toml is never modified. The prompt is passed
 // to the inner shell through a file, so any quoting in it survives.
-func startTmuxLoop(prompt string, maxSteps int, stepsSet bool) error {
+//
+// With until != "" the inner shell re-runs the prompt in fresh agent sessions
+// (each re-reads the repo state, so it resumes cleanly) until the given file
+// exists — the model can only end one task per run, so the loop lives here.
+// A hard cap of 500 iterations bounds a runaway loop.
+func startTmuxLoop(prompt string, maxSteps int, stepsSet bool, until string) error {
 	if _, err := exec.LookPath("tmux"); err != nil {
 		return fmt.Errorf("tmux not found in PATH (brew install tmux)")
 	}
@@ -179,13 +206,28 @@ func startTmuxLoop(prompt string, maxSteps int, stepsSet bool) error {
 	if err != nil {
 		return err
 	}
-	inner := fmt.Sprintf(`AIH_AUTO_APPROVE_ALL=1 exec %q -e "$(cat %q)" -steps %d 2>&1 | tee %q`,
-		bin, promptFile, steps, logFile)
+	run := fmt.Sprintf(`AIH_AUTO_APPROVE_ALL=1 exec %q -e "$(cat %q)" -steps %d`, bin, promptFile, steps)
+	inner := fmt.Sprintf(`%s 2>&1 | tee %q`, run, logFile)
+	if until != "" {
+		absUntil := until
+		if !filepath.IsAbs(absUntil) {
+			absUntil = filepath.Join(wd(), until)
+		}
+		inner = fmt.Sprintf(`for i in $(seq 1 500); do
+  echo "===== loop iteration $i =====" >> %q
+  %s 2>&1 | tee -a %q
+  [ -f %q ] && echo "loop done: %s exists" >> %q && break
+  sleep 10
+done`, logFile, run, logFile, absUntil, absUntil, logFile)
+	}
 	if out, err := exec.Command("tmux", "new-session", "-d", "-s", name, inner).CombinedOutput(); err != nil {
 		return fmt.Errorf("tmux new-session: %v: %s", err, strings.TrimSpace(string(out)))
 	}
 	fmt.Printf("friday tmuxloop started: %s\n", name)
 	fmt.Printf("  dir:  %s\n", wd())
+	if until != "" {
+		fmt.Printf("  loops: until %s exists (max 500 iterations)\n", until)
+	}
 	fmt.Printf("  attach:  tmux attach -t %s   (detach: Ctrl+B then D)\n", name)
 	fmt.Printf("  log:     tail -f %s\n", logFile)
 	fmt.Printf("  prompt:  %s\n", promptFile)
