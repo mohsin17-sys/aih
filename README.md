@@ -333,3 +333,16 @@ event sequence, then file an issue with the relevant lines.
 ## License
 
 MIT — see [LICENSE](LICENSE).
+
+## Known trap: writing loop prompt files from an agent shell
+
+`-tmuxloop` prompt files (and any hand-edited `*-prompt.md`) contain backticks. If an
+agent rewrites one with an UNQUOTED heredoc (`cat > f <<EOF`) or a double-quoted
+string, the shell executes the backticked phrases as command substitution and the
+prompt arrives silently mangled — e.g. "NEVER  — it is merged and dead" with the
+branch name gone. This bit the 2026-12-05 overnight run (had to kill the iteration
+and restart with a fixed file).
+
+Rule: always write/edit prompt files with a QUOTED delimiter (`cat > f <<'EOF'`)
+or with `perl -pi -e` / python. Verify with `grep -c '\`' <file>` that expected
+backticked phrases survived before starting/restarting a loop.
