@@ -196,7 +196,27 @@ func startTmuxLoop(prompt string, maxSteps int, stepsSet bool, until string) err
 	if !stepsSet {
 		steps = 200000 // effectively unbounded: a night of loop work
 	}
+	// One loop per project: a second loop in the same tree means two agents
+	// editing the same files. The lock names the session; a stale lock (its
+	// session is gone) is simply overwritten.
+	lockDir := filepath.Join(wd(), ".aih")
+	if err := os.MkdirAll(lockDir, 0o755); err != nil {
+		return err
+	}
+	lockFile := filepath.Join(lockDir, "tmuxloop.lock")
+	if old, err := os.ReadFile(lockFile); err == nil {
+		name := strings.TrimSpace(string(old))
+		if name != "" {
+			err := exec.Command("tmux", "has-session", "-t", name).Run()
+			if err == nil {
+				return fmt.Errorf("this project already has a loop running (tmux session %q); kill it first: tmux kill-session -t %s", name, name)
+			}
+		}
+	}
 	name := "friday-loop-" + time.Now().Format("20060102-150405")
+	if err := os.WriteFile(lockFile, []byte(name), 0o600); err != nil {
+		return err
+	}
 	promptFile := filepath.Join(os.TempDir(), name+"-prompt.md")
 	if err := os.WriteFile(promptFile, []byte(prompt), 0o600); err != nil {
 		return err
@@ -207,7 +227,13 @@ func startTmuxLoop(prompt string, maxSteps int, stepsSet bool, until string) err
 		return err
 	}
 	run := fmt.Sprintf(`AIH_AUTO_APPROVE_ALL=1 exec %q -e "$(cat %q)" -steps %d`, bin, promptFile, steps)
-	inner := fmt.Sprintf(`%s 2>&1 | tee %q`, run, logFile)
+	// Per-iteration wall clock: a churning agent (red-gate retries, endless
+	// exploration) is killed at the cap and the loop starts a fresh session
+	// that resumes from the repo state. Only applied when timeout(1) exists.
+	if timeoutPath, err := exec.LookPath("timeout"); err == nil {
+		run = fmt.Sprintf(`%s -k 60 90m sh -c %q`, timeoutPath, run)
+	}
+	inner := fmt.Sprintf(`%s 2>&1 | tee %q; rm -f %q`, run, logFile, lockFile)
 	if until != "" {
 		absUntil := until
 		if !filepath.IsAbs(absUntil) {
@@ -216,9 +242,10 @@ func startTmuxLoop(prompt string, maxSteps int, stepsSet bool, until string) err
 		inner = fmt.Sprintf(`for i in $(seq 1 500); do
   echo "===== loop iteration $i =====" >> %q
   %s 2>&1 | tee -a %q
+  rm -f %q
   [ -f %q ] && echo "loop done: %s exists" >> %q && break
   sleep 10
-done`, logFile, run, logFile, absUntil, absUntil, logFile)
+done`, logFile, run, logFile, lockFile, absUntil, absUntil, logFile)
 	}
 	if out, err := exec.Command("tmux", "new-session", "-d", "-s", name, inner).CombinedOutput(); err != nil {
 		return fmt.Errorf("tmux new-session: %v: %s", err, strings.TrimSpace(string(out)))

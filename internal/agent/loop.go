@@ -19,7 +19,16 @@ Rules:
 - for large file bodies (>200 lines), call generate_edit to produce content, then write_file to save it
 - before run_command with side effects, call jev_route and include its decision
 - work incrementally; after each step, verify with read_file or run_command
-- when the task is complete, reply with a short summary and no tool calls`
+- never wrap verification or gate commands (test suites, linters, builds) in timeout(1) —
+  a killed suite proves nothing; run them bare and wait for the full output
+- a gate that exits non-zero is RED: fix it or record it as blocked; never commit a change
+  whose gates you have not seen pass, and never re-run a red gate "with more force"
+- when the task is complete, reply with a short summary and no tool calls
+- in an unattended loop (one task of many, invoked repeatedly): completing one milestone is
+  a START, not the end — when you finish a milestone, continue with the next open item from
+  the task's own work list; only end the run when the WHOLE task is verified done or you are
+  genuinely blocked. Fix mechanical problems yourself; reserve questions for decisions only
+  a human can make.`
 
 type Agent struct {
 	Planner providers.Planner
