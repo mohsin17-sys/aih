@@ -4,14 +4,28 @@ import (
 	"bytes"
 	"context"
 	"fmt"
+	"os"
 	"os/exec"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
 )
 
-// commandTimeout bounds every command execution.
-const commandTimeout = 30 * time.Second
+// commandTimeout bounds every command execution. Default 30s; override with
+// the AIH_COMMAND_TIMEOUT env var (seconds). The override exists because long
+// but legitimate commands — headless test suites (`make test`), asset imports
+// — die at 30s, and a model whose gate runs keep getting killed learns to wrap
+// them in timeout(1) with arbitrary limits instead, which corrupts results
+// worse than the cap it was fleeing.
+func commandTimeout() time.Duration {
+	if s := strings.TrimSpace(os.Getenv("AIH_COMMAND_TIMEOUT")); s != "" {
+		if n, err := strconv.Atoi(s); err == nil && n > 0 {
+			return time.Duration(n) * time.Second
+		}
+	}
+	return 30 * time.Second
+}
 
 // maxResultLines bounds what enters the model's context window.
 const maxResultLines = 40
@@ -75,7 +89,7 @@ func isHardBlocked(cmdStr string) bool {
 func RunCommandTool() *ToolHandler {
 	return &ToolHandler{
 		Name:        "run_command",
-		Description: "Run a shell command in the working directory (30s timeout). Returns exit code, duration, and combined output truncated to the first 40 lines. Read-only commands (ls, cat, df, git status, ...) run without approval; all others require user approval; destructive patterns are always refused.",
+		Description: "Run a shell command in the working directory (30s timeout by default, AIH_COMMAND_TIMEOUT env var overrides). Returns exit code, duration, and combined output truncated to the first 40 lines. Read-only commands (ls, cat, df, git status, ...) run without approval; all others require user approval; destructive patterns are always refused. Never wrap long-running commands in timeout(1) — raise AIH_COMMAND_TIMEOUT instead.",
 		Parameters: map[string]any{
 			"command": map[string]any{"type": "string", "description": "The shell command to run"},
 		},
@@ -97,7 +111,7 @@ func RunCommandTool() *ToolHandler {
 				return "", fmt.Errorf("refused: command matches a hard-blocked destructive pattern and cannot be run even with approval; choose a safer approach")
 			}
 
-			ctx, cancel := context.WithTimeout(context.Background(), commandTimeout)
+			ctx, cancel := context.WithTimeout(context.Background(), commandTimeout())
 			defer cancel()
 
 			start := time.Now()

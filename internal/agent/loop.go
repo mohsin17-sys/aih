@@ -54,6 +54,26 @@ type Agent struct {
 	// Session telemetry
 	TokensIn  int `json:"tokens_in"`
 	TokensOut int `json:"tokens_out"`
+
+	// Spin guard state: consecutive identical tool calls (same tool + args).
+	// Unattended runs have been observed re-running the same verification
+	// command for 40+ minutes; after 3 identical calls in a row the tool
+	// result gets a GUARD warning telling the model to change approach.
+	spinKey   string
+	spinCount int
+}
+
+// spinCheck tracks consecutive identical tool calls and returns how many
+// times the current call has now been made in a row (1 on first occurrence).
+func (a *Agent) spinCheck(name, args string) int {
+	key := name + "\x1f" + args
+	if key == a.spinKey {
+		a.spinCount++
+	} else {
+		a.spinKey = key
+		a.spinCount = 1
+	}
+	return a.spinCount
 }
 
 // record appends an event and streams it if an emitter is attached.
@@ -118,6 +138,7 @@ func (a *Agent) Step(ctx context.Context) (done bool, err error) {
 		json.Unmarshal([]byte(call.Function.Arguments), &args)
 		a.record(Event{Type: "tool_call", Tool: call.Function.Name, Args: args})
 
+		spin := a.spinCheck(call.Function.Name, call.Function.Arguments)
 		result, err := a.runTool(ctx, call.Function.Name, args)
 		msg := providers.Message{
 			Role:       "tool",
@@ -130,6 +151,12 @@ func (a *Agent) Step(ctx context.Context) (done bool, err error) {
 		} else {
 			msg.Content = result
 			a.record(Event{Type: "tool_result", Tool: call.Function.Name, Result: result})
+		}
+		if spin >= 3 {
+			warn := fmt.Sprintf("GUARD: this identical call has now been made %d times in a row. Stop repeating it — change approach, act on the result you already have, or finish and stop.", spin)
+			msg.Content = warn + "\n\n" + msg.Content
+			a.record(Event{Type: "error", Tool: call.Function.Name,
+				Result: fmt.Sprintf("spin guard: identical call repeated %dx", spin)})
 		}
 		a.Messages = append(a.Messages, msg)
 	}

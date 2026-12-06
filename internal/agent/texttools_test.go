@@ -55,3 +55,47 @@ make test
 		t.Fatalf("want 0 calls, got %d", len(c))
 	}
 }
+
+func TestParseTextToolCallsKeylessParameter(t *testing.T) {
+	// A keyless <parameter> body must be consumed and dropped, not rescanned
+	// into garbage keys (observed in the wild 2026-12-05).
+	content := `<function=write_file>
+<parameter>
+content>
+class_name GameFlow
+</parameter>
+<parameter=path>
+godot-remake/scripts/game_flow.gd
+</parameter>
+</function>`
+	calls := parseTextToolCalls(content)
+	if len(calls) != 1 {
+		t.Fatalf("want 1 call, got %d", len(calls))
+	}
+	var args map[string]any
+	if err := json.Unmarshal([]byte(calls[0].Function.Arguments), &args); err != nil {
+		t.Fatalf("arguments not valid JSON: %v", err)
+	}
+	if _, ok := args["content"]; ok {
+		t.Fatalf("keyless parameter leaked into args: %v", args)
+	}
+	if args["path"] != "godot-remake/scripts/game_flow.gd" {
+		t.Fatalf("want path preserved, got %v", args["path"])
+	}
+}
+
+func TestParseTextToolCallsContentWhitespacePreserved(t *testing.T) {
+	// file content keeps its inner formatting; only the markup newline and
+	// trailing blank tail are stripped (TrimSpace corrupted indentation).
+	content := "<function=write_file><parameter=content>\nclass_name X\n\textends Node\n\n\n</parameter></function>"
+	calls := parseTextToolCalls(content)
+	if len(calls) != 1 {
+		t.Fatalf("want 1 call, got %d", len(calls))
+	}
+	var args map[string]any
+	json.Unmarshal([]byte(calls[0].Function.Arguments), &args)
+	want := "class_name X\n\textends Node"
+	if args["content"] != want {
+		t.Fatalf("content mangled:\nwant %q\ngot  %q", want, args["content"])
+	}
+}

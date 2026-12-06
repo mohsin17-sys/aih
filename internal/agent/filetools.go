@@ -63,17 +63,32 @@ func ListDirTool() *ToolHandler {
 func WriteFileTool() *ToolHandler {
 	return &ToolHandler{
 		Name:        "write_file",
-		Description: "Create or overwrite a file with the given content. Use generate_edit to produce content for files longer than ~200 lines.",
+		Description: "Create or overwrite a file with the given content. Use generate_edit to produce content for files longer than ~200 lines. Refuses to overwrite a non-empty file with empty content unless allow_empty=true — an empty content argument is almost always a malformed call, not a real truncation.",
 		Parameters: map[string]any{
 			"path":    map[string]any{"type": "string"},
 			"content": map[string]any{"type": "string"},
+			"allow_empty": map[string]any{
+				"type":        "boolean",
+				"description": "Set true only to genuinely truncate a file to empty.",
+			},
 		},
 		Required:  []string{"path", "content"},
 		Sensitive: true,
 		Run: func(tc ToolContext, args map[string]any) (string, error) {
 			p, _ := args["path"].(string)
 			content, _ := args["content"].(string)
+			allowEmpty, _ := args["allow_empty"].(bool)
 			full := filepath.Join(tc.WorkDir, p)
+			// Data-loss guard: a malformed tool call (bad markup, a truncated
+			// JSON string, a text-recovery artifact) can arrive as empty
+			// content. Overwriting a real file with 0 bytes destroys work that
+			// may be uncommitted. Observed in the wild 2026-12-05: a garbled
+			// call emptied game_flow.gd mid-session.
+			if strings.TrimSpace(content) == "" && !allowEmpty {
+				if st, err := os.Stat(full); err == nil && st.Size() > 0 {
+					return "", fmt.Errorf("refused: %s exists and has %d bytes; the content argument is empty, which almost always means a malformed call, not an intended truncation. If you really want an empty file, re-send with allow_empty=true", p, st.Size())
+				}
+			}
 			if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
 				return "", err
 			}

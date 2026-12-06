@@ -261,7 +261,7 @@ i=0
 while [ "$i" -lt "$MAX_ITERS" ]; do
   i=$((i + 1))
   echo "===== loop iteration $i =====" >> "$LOG"
-  AIH_AUTO_APPROVE_ALL=1 AIH_ITERATION_MINUTES=$ITER_MINUTES "$BIN" -e "$(cat "$PROMPT")" -steps "$STEPS" 2>&1 | tee -a "$LOG"
+  AIH_AUTO_APPROVE_ALL=1 AIH_ITERATION_MINUTES=$ITER_MINUTES AIH_COMMAND_TIMEOUT=${AIH_COMMAND_TIMEOUT:-900} "$BIN" -e "$(cat "$PROMPT")" -steps "$STEPS" 2>&1 | tee -a "$LOG"
   rm -f "$LOCK"
   if [ -n "$UNTIL" ] && [ -f "$UNTIL" ]; then
     echo "loop done: $UNTIL exists" >> "$LOG"

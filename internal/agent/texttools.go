@@ -39,17 +39,31 @@ func parseTextToolCalls(content string) []providers.ToolCall {
 		args := map[string]any{}
 		b := body
 		for {
-			k := strings.Index(b, "<parameter=")
+			// Accept both <parameter=key> and a keyless <parameter>: a keyless
+			// parameter's body must be consumed and dropped, not left in the
+			// scan window — leftover text was misparsed into garbage keys.
+			k := strings.Index(b, "<parameter")
 			if k < 0 {
 				break
 			}
-			b = b[k+len("<parameter="):]
-			m := strings.Index(b, ">")
-			if m < 0 {
-				break
+			b = b[k+len("<parameter"):]
+			key := ""
+			if strings.HasPrefix(b, "=") {
+				b = b[1:]
+				m := strings.Index(b, ">")
+				if m < 0 {
+					break
+				}
+				key = strings.TrimSpace(b[:m])
+				b = b[m+1:]
+			} else if strings.HasPrefix(b, ">") {
+				b = b[1:]
+			} else {
+				// <parameterX...> — not a parameter tag after all; skip past
+				// this occurrence so the scan advances.
+				b = b[1:]
+				continue
 			}
-			key := strings.TrimSpace(b[:m])
-			b = b[m+1:]
 			e := strings.Index(b, "</parameter>")
 			var val string
 			if e < 0 {
@@ -60,7 +74,17 @@ func parseTextToolCalls(content string) []providers.ToolCall {
 				b = b[e+len("</parameter>"):]
 			}
 			if key != "" {
-				args[key] = strings.TrimSpace(val)
+				// Preserve code whitespace for file-content parameters:
+				// TrimSpace corrupts leading indentation in emitted files.
+				// Only strip the single newline that pretty-printed markup
+				// puts after the opening tag, plus trailing blank tail.
+				if key == "content" {
+					val = strings.TrimPrefix(val, "\n")
+					val = strings.TrimRight(val, " \t\n")
+				} else {
+					val = strings.TrimSpace(val)
+				}
+				args[key] = val
 			}
 		}
 		if name == "" {
