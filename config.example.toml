@@ -20,16 +20,22 @@ api_key_file = "~/.config/opencode/subq.key"   # ~ expanded; inline api_key also
 timeout_seconds = 600
 
 [models.editor]
-# Menial/large generation runs on the Fedora PC (6GB VRAM + 48GB RAM, Ollama).
-provider = "fedora"
-base_url = "http://10.0.0.103:11434/v1"
-model = "qwen-coder-friday:latest"
+# Large-content generation runs on THIS machine: Qwen2.5-Coder-7B (4-bit MLX,
+# ~4GB resident) behind the editor-mlx backend below. No network hop, no
+# 600s timeout when another box is asleep.
+provider = "mlx"
+base_url = "http://127.0.0.1:8084/v1"
+model = "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit"
 timeout_seconds = 600
 
 # ---- Local backends (GPU lifecycle) -----------------------------------------
 # friday spawns these on launch and KILLS them on every exit path (normal
 # quit, ctrl+c, SIGTERM, SIGHUP, panic) so the GPU frees up for gaming.
 # release_on_exit also applies to MCP server processes.
+#
+# Each llama.cpp / mlx server hosts exactly ONE model, so the tiers live on
+# separate ports. All models stay resident (~31GB of 48GB unified memory):
+# the main planner on Ollama never gets evicted by a runner call.
 
 [backends]
 enabled = true
@@ -41,9 +47,39 @@ idle_release_minutes = 5
 name = "ollama"
 command = "ollama"
 args = ["serve"]
-env = { OLLAMA_MODELS = "/Volumes/Development/ollama_models", OLLAMA_CONTEXT_LENGTH = "8192", OLLAMA_KV_CACHE_TYPE = "q8_0", OLLAMA_NUM_PARALLEL = "1" }
+env = { OLLAMA_MODELS = "/Volumes/Development/ollama_models", OLLAMA_CONTEXT_LENGTH = "8192", OLLAMA_KV_CACHE_TYPE = "q8_0", OLLAMA_NUM_PARALLEL = "1", OLLAMA_FLASH_ATTENTION = "1" }
 port = 11434                                   # readiness probe
 log_file = "/tmp/friday-ollama.log"            # if ollama is already running, friday uses it and does not kill it
+
+# Each llama.cpp / mlx server hosts exactly ONE model, so the tiers live on
+# separate ports. All models stay resident (~31GB of 48GB unified memory):
+# the main planner on Ollama never gets evicted by a runner call.
+
+[[backends.services]]
+# Gemma 3n E2B tier — llama.cpp (the mlx-community 4-bit repos do not load
+# on current mlx-lm; these are the same GGUFs ollama served, now resident
+# in their own process so the planner never gets evicted).
+name = "gemma-e2b"
+command = "/opt/homebrew/bin/llama-server"
+args = ["--model", "/Users/personalaccount/Projects/FridayAgent/models/llm/gemma-3n-E2B-it-q4_K_M.gguf", "--port", "8082", "-ngl", "99"]
+port = 8082
+log_file = "/tmp/friday-gemma-e2b.log"
+
+[[backends.services]]
+# Gemma 3n E4B tier — the bigger of the two gemma runners.
+name = "gemma-e4b"
+command = "/opt/homebrew/bin/llama-server"
+args = ["--model", "/Users/personalaccount/Projects/FridayAgent/models/llm/gemma-3n-E4B-it-q4_K_M.gguf", "--port", "8083", "-ngl", "99"]
+port = 8083
+log_file = "/tmp/friday-gemma-e4b.log"
+
+[[backends.services]]
+# Editor tier — Qwen2.5-Coder-7B 4-bit for generate_edit (large file bodies).
+name = "editor-mlx"
+command = "/Users/personalaccount/mlx-server/bin/python"
+args = ["-m", "mlx_lm.server", "--model", "mlx-community/Qwen2.5-Coder-7B-Instruct-4bit", "--port", "8084"]
+port = 8084
+log_file = "/tmp/friday-editor-mlx.log"
 
 # ---- Delegation runners -----------------------------------------------------
 # CLI runners spawn an external agent binary ({prompt} substituted) and are
@@ -87,6 +123,31 @@ model = "subq-savant-1.4"
 base_url = "https://api.subq.ai/v1"
 api_key_file = "~/.config/opencode/subq.key"
 timeout_seconds = 600
+
+# ---- 4-model local tier ------------------------------------------------------
+# Small local models for cheap second opinions, routing and drafting.
+# fast_run doubles as the LOCAL WATCHER TIER: it reviews the session every
+# AIH_WATCH_EVERY steps; claude_run/agy_run only confirm steers and join
+# trigger reviews. gemma3n + embeddinggemma run via llama.cpp backends above;
+# the fast tier via the mlx backend.
+
+[runners.gemma_e2b_run]
+enabled = true
+model = "gemma-3n-e2b"
+base_url = "http://127.0.0.1:8082/v1"
+timeout_seconds = 300
+
+[runners.gemma_e4b_run]
+enabled = true
+model = "gemma-3n-e4b"
+base_url = "http://127.0.0.1:8083/v1"
+timeout_seconds = 300
+
+[runners.fast_run]
+enabled = true
+model = "mlx-community/Qwen3-0.6B-4bit"
+base_url = "http://127.0.0.1:8080/v1"
+timeout_seconds = 120
 
 # ---- Jev routing orchestrator (optional) ------------------------------------
 [jev]

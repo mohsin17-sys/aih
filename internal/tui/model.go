@@ -494,6 +494,9 @@ func (m *Model) renderEvent(ev agent.Event) {
 	case "error":
 		m.appendTranscript(errStyle.Render("✗ "+ev.Tool+": "+clip(firstLine(ev.Result), maxInt(10, m.clipWidth-2))) + "\n")
 
+	case "compact":
+		m.appendTranscript(watchStyle.Render("⌁ "+clip(firstLine(ev.Result), maxInt(10, m.clipWidth-3))) + "\n")
+
 	case "watcher":
 		// Pseudo-event from the loop: a review is starting (not counted).
 		if ev.Tool == "trigger" {

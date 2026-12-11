@@ -60,6 +60,11 @@ type Agent struct {
 	// repeated errors. A steer verdict from any watcher is mandatory.
 	Watchers []Watcher
 
+	// Summarizer, when non-nil, compacts old conversation turns into a
+	// state card once the history grows past the compaction threshold
+	// (see compact.go). Without it, history grows unbounded.
+	Summarizer providers.Planner
+
 	// Session telemetry
 	TokensIn  int `json:"tokens_in"`
 	TokensOut int `json:"tokens_out"`
@@ -192,18 +197,48 @@ func (a *Agent) Run(ctx context.Context, maxSteps int) error {
 		}
 		// Hard rule: the harness — not the model — schedules watcher
 		// reviews, and a steer verdict is injected as a mandatory system
-		// message (see watch.go).
+		// message (see watch.go). Tiers keep it cheap: periodic reviews
+		// consult local watchers only; cloud watchers join on triggers
+		// (repeated errors, spin guard) or to confirm a local steer.
 		if a.watcherDue(stepsSinceWatch, a.spinCount, a.errStreak) {
-			a.record(Event{Type: "watcher", Tool: "trigger",
-				Result: fmt.Sprintf("review at step %d", i+1)})
-			for _, v := range a.runWatchers(ctx,
-				"The agent is mid-task; check for loops, hallucinations or a wrong approach.") {
-				if steerKinds[v.Kind] {
-					a.applySteer(v)
+			trigger := a.errStreak >= 3 || a.spinCount >= 3
+			if trigger {
+				a.record(Event{Type: "watcher", Tool: "trigger",
+					Result: fmt.Sprintf("trigger review at step %d (errors=%d spin=%d)", i+1, a.errStreak, a.spinCount)})
+				verdicts, _ := a.runWatchers(ctx,
+					"The agent hit repeated errors or repeated identical calls; judge hard whether it is looping, hallucinating or on the wrong path.", "")
+				for _, v := range verdicts {
+					if steerKinds[v.Kind] {
+						a.applySteer(v)
+					}
+				}
+			} else {
+				a.record(Event{Type: "watcher", Tool: "trigger",
+					Result: fmt.Sprintf("periodic review at step %d", i+1)})
+				verdicts, _ := a.runWatchers(ctx,
+					"The agent is mid-task; check for loops, hallucinations or a wrong approach.", "local")
+				if anySteer(verdicts) {
+					// Local flag alone is not trusted: confirm with the
+					// escalate tier before steering. If no escalate watcher
+					// exists, or every one of them is unavailable, the
+					// local verdict stands.
+					cloud, alive := a.runWatchers(ctx,
+						"A local watcher flagged this session. Review the digest yourself and confirm or overrule the flag.", "escalate")
+					if alive > 0 {
+						verdicts = cloud
+					}
+					for _, v := range verdicts {
+						if steerKinds[v.Kind] {
+							a.applySteer(v)
+							break
+						}
+					}
 				}
 			}
 			stepsSinceWatch = 0
 		}
+		// Keep the per-step prompt (and the KV cache under it) bounded.
+		a.compactIfNeeded(ctx)
 	}
 	return fmt.Errorf("max steps (%d) reached", maxSteps)
 }
@@ -223,6 +258,12 @@ func (a *Agent) applyPreplan() {
 		}
 	}
 	if task == "" {
+		return
+	}
+	// Cheap rule: short tasks do not need a cloud plan draft — the main
+	// planner handles them fine and preplanning them wastes a paid call
+	// and startup latency. Threshold is tunable via AIH_PREPLAN_MIN_CHARS.
+	if len(strings.TrimSpace(task)) < preplanMinChars() {
 		return
 	}
 	system := `Draft a concise step-by-step execution plan for the task below.

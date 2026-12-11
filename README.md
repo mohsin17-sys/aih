@@ -212,20 +212,47 @@ in their answer.
 
 ## Watcher reviews (hard rule)
 
-Installed CLI runners `claude_run` and `agy_run` are wired as **watchers**: the
-run loop itself — not the model — decides when they review the session. A
-review fires on a schedule (every 8 steps, `AIH_WATCH_EVERY`), after 3
-consecutive tool errors, and when the spin guard sees repeated identical
-calls. Each watcher gets a read-only transcript digest and must answer with
-exactly one verdict: `OK`, `LOOP`, `HALLUCINATION` or `WRONG_APPROACH`.
+Installed reviewers watch every session automatically. The run loop itself —
+not the model — decides when a review fires: every 8 steps (`AIH_WATCH_EVERY`),
+after 3 consecutive tool errors, and when the spin guard sees repeated
+identical calls.
+
+Reviews are **tiered** to keep them cheap:
+
+- **local tier** — the fast local model (`fast_run`) reviews every periodic
+  cycle; sub-second, zero API cost.
+- **escalate tier** — cloud CLIs `claude_run` and `agy_run` join trigger
+  reviews (errors, spin guard) and confirm any local steer before it applies.
+  Watchers of the same tier run in parallel.
 
 A steer verdict is mandatory: it is injected into the model's context as a
 `WATCHER STEER` system message, the system prompt forbids continuing the
 flagged behaviour, and spin/error state resets so the changed approach starts
-clean. Watcher verdicts appear live in the transcript as `⚖ claude_run: ...`
-(cyan for OK, red for a steer) and in the panel as **Watch reviews**. Watchers
-are reviewers only — they cannot edit files; their verdicts are instructions
-to the main planner, enforced by the harness.
+clean. A local flag alone never steers while a live cloud reviewer overrules
+it; if every cloud watcher is unavailable, the local verdict stands. Verdicts
+appear live in the transcript as `⚖ claude_run: ...` (cyan OK, red steer) and
+in the panel as **Watch reviews**. Watchers are reviewers only — they cannot
+edit files; their verdicts are instructions to the main planner, enforced by
+the harness.
+
+## Context compaction
+
+Long sessions (overnight loops) grow the message history without bound, which
+inflates every prompt and the KV cache computed from it. When the conversation
+passes `AIH_COMPACT_AT` chars (default 40000), older turns are replaced by one
+system message holding a **state card** (TASK / DONE / DECISIONS / NEXT /
+GOTCHAS) summarized by the preplan model. The last `AIH_COMPACT_KEEP` chars
+(default 12000) stay verbatim, tool-call groups are never split, and system
+messages (plans, watcher steers) are always kept. Prompt length per step stays
+near-constant no matter how long the session runs. Compaction events show as
+`⌁` lines in the transcript.
+
+## Lazy MCP servers
+
+No MCP server process is spawned at launch. Every enabled server gets its
+gateway tool immediately, but the process starts on the first gateway call or
+`mcp_list_tools` — launch stays fast and idle processes are zero. `mcp_status`
+reports per-server state: running, not started yet, failed, or disabled.
 
 ## The telemetry panel
 

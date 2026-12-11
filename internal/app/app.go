@@ -61,22 +61,20 @@ func NewAgent(wd string, approver func(agent.ApprovalRequest) bool) (*agent.Agen
 		tools["generate_edit"] = agent.GenerateEditTool(editor)
 	}
 
-	// ---- MCP servers as gateway tools ----
+	// ---- MCP servers as gateway tools (lazy start) ----
 	// 11 servers expose ~190 tools; registering each tool would blow past
 	// local context windows. Each server gets ONE gateway tool; schemas are
-	// fetched on demand via mcp_list_tools.
+	// fetched on demand via mcp_list_tools. No server process is spawned at
+	// launch — a gateway's first call (or mcp_list_tools) starts it, which
+	// keeps launch fast and idle processes at zero.
 	registry := mcp.NewRegistry(cfg.MCP.Servers)
-	if err := registry.ConnectAll(); err != nil {
-		// partial failures are non-fatal: keep the servers that did start,
-		// and give the agent a tool to read the failure report
-		tools["mcp_status"] = &agent.ToolHandler{
-			Name:        "mcp_status",
-			Description: "Reports which MCP servers failed to start (call if a gateway errors with unknown server).",
-			Parameters:  map[string]any{},
-			Run: func(tc agent.ToolContext, args map[string]any) (string, error) {
-				return err.Error(), nil
-			},
-		}
+	tools["mcp_status"] = &agent.ToolHandler{
+		Name:        "mcp_status",
+		Description: "Reports the state of every configured MCP server: running, not started yet (lazy start), failed, or disabled. Call this if a gateway errors.",
+		Parameters:  map[string]any{},
+		Run: func(tc agent.ToolContext, args map[string]any) (string, error) {
+			return registry.Status(), nil
+		},
 	}
 	for name, gateway := range registry.Gateways() {
 		tools[name] = gateway
@@ -94,11 +92,12 @@ func NewAgent(wd string, approver func(agent.ApprovalRequest) bool) (*agent.Agen
 
 	shutdowns := []func(){registry.CloseAll, bm.Stop}
 	ag := &agent.Agent{
-		Planner:  planner,
-		Preplan:  buildPreplan(cfg),
-		Tools:    tools,
-		WorkDir:  wd,
-		Messages: []providers.Message{{Role: "system", Content: agent.SystemPrompt}},
+		Planner:    planner,
+		Preplan:    buildPreplan(cfg),
+		Summarizer: buildPreplan(cfg),
+		Tools:      tools,
+		WorkDir:    wd,
+		Messages:   []providers.Message{{Role: "system", Content: agent.SystemPrompt}},
 		Shutdown: func() {
 			for i := len(shutdowns) - 1; i >= 0; i-- {
 				shutdowns[i]()
@@ -119,15 +118,25 @@ func NewAgent(wd string, approver func(agent.ApprovalRequest) bool) (*agent.Agen
 		}
 	}
 
-	// ---- watchers (hard rule): installed CLI reviewers review the session
+	// ---- watchers (hard rule): installed reviewers review the session
 	// automatically. The loop schedules them (watch.go); each review is
 	// read-only by instruction and a steer verdict is mandatory for the
-	// main model.
+	// main model. Tiers keep it cheap: the fast local model reviews every
+	// cycle; cloud CLIs (claude_run, agy_run) confirm steers and join
+	// trigger reviews.
+	if h, ok := runnerTools["fast_run"]; ok {
+		ag.Watchers = append(ag.Watchers, agent.Watcher{
+			Name: "fast_run", Tier: "local",
+			Ask: func(ctx context.Context, prompt string) (string, error) {
+				return h.Run(agent.ToolContext{}, map[string]any{"prompt": prompt})
+			},
+		})
+	}
 	for _, name := range []string{"claude_run", "agy_run"} {
 		if h, ok := runnerTools[name]; ok {
 			runner := h
 			ag.Watchers = append(ag.Watchers, agent.Watcher{
-				Name: name,
+				Name: name, Tier: "escalate",
 				Ask: func(ctx context.Context, prompt string) (string, error) {
 					return runner.Run(agent.ToolContext{}, map[string]any{"prompt": prompt})
 				},
@@ -152,6 +161,11 @@ func listMCPToolsTool(reg *mcp.Registry) *agent.ToolHandler {
 			server, _ := args["server"].(string)
 			if server == "" {
 				return "", fmt.Errorf("server is required")
+			}
+			// Lazy start: listing tools from a not-yet-started server
+			// spawns it (that is the point — discovery without launch cost).
+			if err := reg.EnsureConnected(server); err != nil {
+				return "", fmt.Errorf("%v (call mcp_status for details)", err)
 			}
 			names, ok := reg.ServerToolNames(server)
 			if !ok {

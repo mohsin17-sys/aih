@@ -7,6 +7,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"aiharness/internal/providers"
@@ -16,9 +17,31 @@ import (
 // The harness — not the model — decides when a review happens, and a steer
 // verdict is mandatory. That is what makes watcher steering a hard rule in
 // code instead of prose in the system prompt.
+//
+// Tier splits the cost: "local" watchers (small local models) run every
+// scheduled review; "escalate" watchers (cloud CLIs) run only on trigger
+// reviews (errors, spin guard) or to confirm a local steer.
 type Watcher struct {
 	Name string
+	Tier string // "", "local" = cheap tier; "escalate" = cloud tier
 	Ask  func(ctx context.Context, prompt string) (string, error)
+}
+
+func watcherTier(w Watcher) string {
+	if w.Tier == "escalate" {
+		return "escalate"
+	}
+	return "local"
+}
+
+// hasTier reports whether any watcher belongs to the given tier.
+func (a *Agent) hasTier(tier string) bool {
+	for _, w := range a.Watchers {
+		if watcherTier(w) == tier {
+			return true
+		}
+	}
+	return false
 }
 
 // watcherEvery returns the periodic review interval in planner steps.
@@ -27,6 +50,14 @@ func watcherEvery() int {
 		return v
 	}
 	return 8
+}
+
+// preplanMinChars: tasks shorter than this skip the cloud preplan draft.
+func preplanMinChars() int {
+	if v, err := strconv.Atoi(os.Getenv("AIH_PREPLAN_MIN_CHARS")); err == nil && v >= 0 {
+		return v
+	}
+	return 200
 }
 
 const watcherPromptTemplate = `You are a WATCHER over an autonomous coding agent. %s
@@ -104,28 +135,67 @@ func (a *Agent) watchDigest() string {
 	return b.String()
 }
 
-// runWatchers consults every configured watcher with the digest. A watcher
-// that is unavailable is recorded but never fatal.
-func (a *Agent) runWatchers(ctx context.Context, reason string) []watcherVerdict {
+// runWatchers consults the watchers of one tier ("" = all) in parallel with
+// the digest. A watcher that is unavailable is recorded but never fatal.
+// Recording happens on the calling goroutine only — Ask runs concurrently,
+// record does not. Returns the verdicts and how many watchers answered.
+func (a *Agent) runWatchers(ctx context.Context, reason string, tier string) ([]watcherVerdict, int) {
 	digest := a.watchDigest()
 	if strings.TrimSpace(digest) == "" {
-		return nil
+		return nil, 0
 	}
-	var out []watcherVerdict
+	var chosen []Watcher
 	for _, w := range a.Watchers {
-		wctx, cancel := context.WithTimeout(ctx, 90*time.Second)
-		prompt := fmt.Sprintf(watcherPromptTemplate, reason, digest)
-		ans, err := w.Ask(wctx, prompt)
-		cancel()
-		if err != nil {
-			a.record(Event{Type: "watcher", Tool: w.Name, Result: "unavailable: " + err.Error()})
+		if tier == "" || watcherTier(w) == tier {
+			chosen = append(chosen, w)
+		}
+	}
+	if len(chosen) == 0 {
+		return nil, 0
+	}
+
+	type wres struct {
+		w   Watcher
+		ans string
+		err error
+	}
+	results := make([]wres, len(chosen))
+	var wg sync.WaitGroup
+	for i, w := range chosen {
+		wg.Add(1)
+		go func(i int, w Watcher) {
+			defer wg.Done()
+			wctx, cancel := context.WithTimeout(ctx, 90*time.Second)
+			defer cancel()
+			ans, err := w.Ask(wctx, fmt.Sprintf(watcherPromptTemplate, reason, digest))
+			results[i] = wres{w: w, ans: ans, err: err}
+		}(i, w)
+	}
+	wg.Wait()
+
+	var out []watcherVerdict
+	alive := 0
+	for _, r := range results {
+		if r.err != nil {
+			a.record(Event{Type: "watcher", Tool: r.w.Name, Result: "unavailable: " + r.err.Error()})
 			continue
 		}
-		v := parseVerdict(w.Name, ans)
-		a.record(Event{Type: "watcher", Tool: w.Name, Result: v.Kind + ": " + v.Note})
+		alive++
+		v := parseVerdict(r.w.Name, r.ans)
+		a.record(Event{Type: "watcher", Tool: r.w.Name, Result: v.Kind + ": " + v.Note})
 		out = append(out, v)
 	}
-	return out
+	return out, alive
+}
+
+// anySteer reports whether any verdict forces a course change.
+func anySteer(vs []watcherVerdict) bool {
+	for _, v := range vs {
+		if steerKinds[v.Kind] {
+			return true
+		}
+	}
+	return false
 }
 
 // watcherDue reports whether the hard rule requires a review now: after

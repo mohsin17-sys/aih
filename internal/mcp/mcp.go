@@ -22,7 +22,10 @@ import (
 
 const protocolVersion = "2024-11-05"
 
-// Registry holds every connected MCP server.
+// Registry holds every configured MCP server. Servers start LAZILY: a
+// gateway exists for every enabled server in the config, but the process
+// is spawned, handshaked and discovered only on the first call (see
+// EnsureConnected). This keeps launch fast and idle processes at zero.
 type Registry struct {
 	cfg map[string]config.MCPServerCfg
 	mu  sync.Mutex
@@ -30,34 +33,60 @@ type Registry struct {
 	// tools by their ORIGINAL tool name for gateway routing.
 	clients  []*Client
 	byServer map[string]map[string]*agent.ToolHandler
+	started  map[string]bool
+	failed   map[string]string // server -> last start error
 	count    int
 }
 
 func NewRegistry(servers map[string]config.MCPServerCfg) *Registry {
-	return &Registry{cfg: servers, byServer: map[string]map[string]*agent.ToolHandler{}}
+	return &Registry{
+		cfg:      servers,
+		byServer: map[string]map[string]*agent.ToolHandler{},
+		started:  map[string]bool{},
+		failed:   map[string]string{},
+	}
 }
 
-// ConnectAll starts every enabled server, handshakes, and discovers tools.
-// Individual server failures are collected and returned together — the
-// agent still runs with its built-in tools and whatever servers did start.
-func (r *Registry) ConnectAll() error {
+// EnsureConnected starts one server if it is not running yet. Safe to call
+// concurrently; the first caller wins, the rest wait and reuse.
+func (r *Registry) EnsureConnected(name string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	r.byServer = map[string]map[string]*agent.ToolHandler{}
-	r.count = 0
+	if r.started[name] {
+		return nil
+	}
+	cfg, ok := r.cfg[name]
+	if !ok {
+		return fmt.Errorf("unknown server %q", name)
+	}
+	if !cfg.Enabled || cfg.Command == "" {
+		return fmt.Errorf("server %q is disabled in config", name)
+	}
+	c, err := connect(name, cfg)
+	if err != nil {
+		r.failed[name] = err.Error()
+		return fmt.Errorf("start %s: %w", name, err)
+	}
+	r.clients = append(r.clients, c)
+	r.byServer[name] = c.byTool
+	r.count += len(c.byTool)
+	r.started[name] = true
+	delete(r.failed, name)
+	return nil
+}
+
+// ConnectAll starts every enabled server eagerly. Kept for compatibility
+// and diagnostics; normal launches use lazy start and never call this.
+// Individual server failures are collected and returned together.
+func (r *Registry) ConnectAll() error {
 	var problems []string
 	for name, cfg := range r.cfg {
 		if !cfg.Enabled || cfg.Command == "" {
 			continue
 		}
-		c, err := connect(name, cfg)
-		if err != nil {
-			problems = append(problems, fmt.Sprintf("%s: %v", name, err))
-			continue
+		if err := r.EnsureConnected(name); err != nil {
+			problems = append(problems, err.Error())
 		}
-		r.clients = append(r.clients, c)
-		r.byServer[name] = c.byTool
-		r.count += len(c.byTool)
 	}
 	if len(problems) > 0 {
 		return fmt.Errorf("mcp servers failed to start: %s", strings.Join(problems, "; "))
@@ -65,21 +94,60 @@ func (r *Registry) ConnectAll() error {
 	return nil
 }
 
-// Gateways returns ONE ToolHandler per connected server. Each gateway takes
-// {tool, arguments} and routes to that server's tool. This keeps the
-// planner prompt small (~one entry per server instead of one per tool) —
-// with 11 servers exposing ~190 tools, per-tool registration alone exceeds
-// most local models' context windows.
-func (r *Registry) Gateways() map[string]*agent.ToolHandler {
+// Status renders one line per configured server for the mcp_status tool.
+func (r *Registry) Status() string {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	out := map[string]*agent.ToolHandler{}
+	names := make([]string, 0, len(r.cfg))
+	for n := range r.cfg {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var b strings.Builder
+	for _, n := range names {
+		switch {
+		case r.started[n]:
+			fmt.Fprintf(&b, "%s: running (%d tools)\n", n, len(r.byServer[n]))
+		case r.failed[n] != "":
+			fmt.Fprintf(&b, "%s: FAILED — %s\n", n, r.failed[n])
+		default:
+			if r.cfg[n].Enabled {
+				fmt.Fprintf(&b, "%s: not started yet (lazy — starts on first call)\n", n)
+			} else {
+				fmt.Fprintf(&b, "%s: disabled in config\n", n)
+			}
+		}
+	}
+	return strings.TrimSpace(b.String())
+}
+
+// Gateways returns ONE ToolHandler per ENABLED server (whether or not it
+// has been started yet — servers connect lazily on first call). Each
+// gateway takes {tool, arguments} and routes to that server's tool. This
+// keeps the planner prompt small (~one entry per server instead of one per
+// tool) — with 11 servers exposing ~190 tools, per-tool registration alone
+// exceeds most local models' context windows.
+func (r *Registry) Gateways() map[string]*agent.ToolHandler {
+	// Snapshot the enabled servers under the lock, then build gateways
+	// WITHOUT it: gatewayDesc re-locks to read live tools, and sync.Mutex
+	// is not reentrant — calling it under this lock deadlocks at startup.
+	type entry struct {
+		name string
+		cfg  config.MCPServerCfg
+	}
+	r.mu.Lock()
+	var entries []entry
 	for name, cfg := range r.cfg {
-		tools := r.byServer[name]
-		if len(tools) == 0 {
+		if !cfg.Enabled || cfg.Command == "" {
 			continue
 		}
-		out[gatewayName(name)] = gatewayTool(name, cfg, tools)
+		entries = append(entries, entry{name: name, cfg: cfg})
+	}
+	r.mu.Unlock()
+
+	out := map[string]*agent.ToolHandler{}
+	for _, e := range entries {
+		out[gatewayName(e.name)] = gatewayTool(r, e.name, e.cfg)
 	}
 	return out
 }
@@ -88,15 +156,7 @@ func gatewayName(server string) string {
 	return sanitizeToolName("mcp", server)
 }
 
-func gatewayTool(server string, cfg config.MCPServerCfg, tools map[string]*agent.ToolHandler) *agent.ToolHandler {
-	names := make([]string, 0, len(tools))
-	for n := range tools {
-		names = append(names, strings.TrimPrefix(n, "mcp_"+server+"_"))
-	}
-	sort.Strings(names)
-	desc := fmt.Sprintf("[mcp:%s] Run a tool on the %s MCP server. Available tools: %s. "+
-		"Call mcp_list_tools with this server name first if you need a tool's exact parameters.",
-		server, server, strings.Join(names, ", "))
+func gatewayTool(r *Registry, server string, cfg config.MCPServerCfg) *agent.ToolHandler {
 	callTimeout := time.Duration(cfg.TimeoutSeconds) * time.Second
 	if callTimeout <= 0 {
 		callTimeout = 300 * time.Second
@@ -104,7 +164,7 @@ func gatewayTool(server string, cfg config.MCPServerCfg, tools map[string]*agent
 	approve := cfg.Approve
 	return &agent.ToolHandler{
 		Name:        gatewayName(server),
-		Description: clip(desc, 1400),
+		Description: clip(gatewayDesc(r, server), 1400),
 		Parameters: map[string]any{
 			"tool":      map[string]any{"type": "string", "description": "Tool name (without the mcp_<server>_ prefix)"},
 			"arguments": map[string]any{"type": "object", "description": "Arguments object for that tool"},
@@ -116,10 +176,15 @@ func gatewayTool(server string, cfg config.MCPServerCfg, tools map[string]*agent
 			if toolName == "" {
 				return "", fmt.Errorf("tool is required")
 			}
-			handler, ok := tools["mcp_"+server+"_"+sanitizeToolName(toolName)]
+			// Lazy start: first call spawns the server, handshakes and
+			// discovers tools; later calls reuse the live process.
+			if err := r.EnsureConnected(server); err != nil {
+				return "", fmt.Errorf("%v (call mcp_status for details)", err)
+			}
+			handler, ok := r.lookup(server, "mcp_"+server+"_"+sanitizeToolName(toolName))
 			if !ok {
 				// tolerate exact names that are already fully qualified
-				handler, ok = tools[sanitizeToolName(toolName)]
+				handler, ok = r.lookup(server, sanitizeToolName(toolName))
 			}
 			if !ok {
 				return "", fmt.Errorf("unknown tool %q on server %q; call mcp_list_tools to see valid names", toolName, server)
@@ -131,6 +196,39 @@ func gatewayTool(server string, cfg config.MCPServerCfg, tools map[string]*agent
 			return handler.Run(tc, callArgs)
 		},
 	}
+}
+
+// gatewayDesc builds the gateway description from live tools when the
+// server is already running, or a lazy-start notice when it is not.
+func gatewayDesc(r *Registry, server string) string {
+	r.mu.Lock()
+	tools := r.byServer[server]
+	r.mu.Unlock()
+	if len(tools) > 0 {
+		names := make([]string, 0, len(tools))
+		for n := range tools {
+			names = append(names, strings.TrimPrefix(n, "mcp_"+server+"_"))
+		}
+		sort.Strings(names)
+		return fmt.Sprintf("[mcp:%s] Run a tool on the %s MCP server. Available tools: %s. "+
+			"Call mcp_list_tools with this server name first if you need a tool's exact parameters.",
+			server, server, strings.Join(names, ", "))
+	}
+	return fmt.Sprintf("[mcp:%s] Run a tool on the %s MCP server. The server starts on first use "+
+		"(first call is slower). Call mcp_list_tools with this server name to see its tools "+
+		"and their exact parameters.", server, server)
+}
+
+// lookup finds a tool handler by original name on one server.
+func (r *Registry) lookup(server, name string) (*agent.ToolHandler, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	tools, ok := r.byServer[server]
+	if !ok {
+		return nil, false
+	}
+	h, ok := tools[name]
+	return h, ok
 }
 
 // Tools returns every discovered handler keyed by its full name

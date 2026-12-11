@@ -76,7 +76,7 @@ func TestSteerInjection(t *testing.T) {
 	fw := &fakeWatcher{reply: "LOOP: stuck repeating the same call"}
 	a.Watchers = []Watcher{fw.asWatcher()}
 
-	verdicts := a.runWatchers(context.Background(), "test")
+	verdicts, _ := a.runWatchers(context.Background(), "test", "")
 	if len(verdicts) != 1 || verdicts[0].Kind != "LOOP" {
 		t.Fatalf("expected one LOOP verdict, got %+v", verdicts)
 	}
@@ -101,7 +101,7 @@ func TestWatcherUnavailableNonFatal(t *testing.T) {
 	a.Watchers = []Watcher{{Name: "dead", Ask: func(ctx context.Context, prompt string) (string, error) {
 		return "", fmt.Errorf("cli not found")
 	}}}
-	vs := a.runWatchers(context.Background(), "test")
+	vs, _ := a.runWatchers(context.Background(), "test", "")
 	if len(vs) != 0 {
 		t.Fatalf("dead watcher must yield no verdicts, got %+v", vs)
 	}
@@ -160,5 +160,185 @@ func TestRunLoopAssignsWatchers(t *testing.T) {
 	}
 	if !watched {
 		t.Error("watcher review not recorded as an event")
+	}
+}
+
+func TestTieredEscalation(t *testing.T) {
+	// Periodic review: a local steer alone must NOT steer while the cloud
+	// tier is alive and says OK; it must steer when the cloud confirms.
+	newAgent := func(local, cloud *fakeWatcher) *Agent {
+		a := &Agent{Tools: map[string]*ToolHandler{}}
+		a.record(Event{Type: "tool_call", Tool: "list_dir", Args: map[string]any{}})
+		lw := *local
+		cw := *cloud
+		lwTier := Watcher{Name: "fast", Tier: "local", Ask: lw.asWatcher().Ask}
+		cwTier := Watcher{Name: "claude_run", Tier: "escalate", Ask: cw.asWatcher().Ask}
+		a.Watchers = []Watcher{lwTier, cwTier}
+		return a
+	}
+
+	// cloud overrules → no steer
+	a := newAgent(&fakeWatcher{reply: "LOOP: suspicious"}, &fakeWatcher{reply: "OK: fine actually"})
+	vs, alive := a.runWatchers(context.Background(), "r", "local")
+	if !anySteer(vs) || alive != 1 {
+		t.Fatalf("local should flag, got %+v alive=%d", vs, alive)
+	}
+	cloud, cloudAlive := a.runWatchers(context.Background(), "r", "escalate")
+	if cloudAlive == 0 || anySteer(cloud) {
+		t.Fatalf("cloud should overrule, got %+v", cloud)
+	}
+
+	// cloud confirms → steer applies
+	a2 := newAgent(&fakeWatcher{reply: "LOOP: suspicious"}, &fakeWatcher{reply: "LOOP: confirmed, stuck"})
+	vs2, _ := a2.runWatchers(context.Background(), "r", "local")
+	cloud2, alive2 := a2.runWatchers(context.Background(), "r", "escalate")
+	if alive2 == 0 || !anySteer(vs2) || !anySteer(cloud2) {
+		t.Fatalf("both tiers should flag: %+v / %+v", vs2, cloud2)
+	}
+	a2.applySteer(cloud2[len(cloud2)-1])
+	if !strings.Contains(a2.Messages[len(a2.Messages)-1].Content, "WATCHER STEER") {
+		t.Fatal("confirmed steer did not apply")
+	}
+
+	// cloud unavailable → local verdict stands (handled in Run; here the
+	// watcherDue + dead-escalate path is covered by alive==0 semantics)
+	dead := &Agent{Tools: map[string]*ToolHandler{}}
+	dead.record(Event{Type: "tool_call", Tool: "list_dir", Args: map[string]any{}})
+	dead.Watchers = []Watcher{{Name: "claude_run", Tier: "escalate",
+		Ask: func(ctx context.Context, prompt string) (string, error) {
+			return "", fmt.Errorf("cli not found")
+		}}}
+	_, aliveDead := dead.runWatchers(context.Background(), "r", "escalate")
+	if aliveDead != 0 {
+		t.Fatal("dead watcher must report alive=0")
+	}
+}
+
+func TestParallelWatchersRun(t *testing.T) {
+	// Both tiers asked together on a trigger review: "" tier filter means
+	// everyone answers, and all verdicts come back.
+	a := &Agent{Tools: map[string]*ToolHandler{}}
+	a.record(Event{Type: "tool_call", Tool: "list_dir", Args: map[string]any{}})
+	a.Watchers = []Watcher{
+		{Name: "fast", Tier: "local", Ask: func(ctx context.Context, prompt string) (string, error) {
+			return "OK: fine", nil
+		}},
+		{Name: "claude_run", Tier: "escalate", Ask: func(ctx context.Context, prompt string) (string, error) {
+			return "HALLUCINATION: file never written", nil
+		}},
+	}
+	vs, alive := a.runWatchers(context.Background(), "r", "")
+	if alive != 2 || len(vs) != 2 {
+		t.Fatalf("expected 2 verdicts from 2 watchers, got %d verdicts, alive %d", len(vs), alive)
+	}
+	if !anySteer(vs) {
+		t.Fatal("escalate hallucination verdict should steer")
+	}
+}
+
+func TestPreplanMinChars(t *testing.T) {
+	t.Setenv("AIH_PREPLAN_MIN_CHARS", "10")
+	if preplanMinChars() != 10 {
+		t.Fatal("env override ignored")
+	}
+	t.Setenv("AIH_PREPLAN_MIN_CHARS", "")
+	if preplanMinChars() != 200 {
+		t.Fatal("default should be 200")
+	}
+}
+
+// fakeSummarizer is a Planner that returns a fixed state card.
+type fakeSummarizer struct{ calls int }
+
+func (f *fakeSummarizer) Name() string { return "fake-sum" }
+
+func (f *fakeSummarizer) Chat(msgs []providers.Message, tools []providers.Tool) (*providers.ChatResult, error) {
+	f.calls++
+	if len(msgs) < 2 {
+		return nil, fmt.Errorf("expected system+user prompt")
+	}
+	return &providers.ChatResult{
+		Messages: []providers.Message{{Role: "assistant", Content: "TASK: x\nDONE: old work summarized"}},
+		Via:      f.Name(),
+	}, nil
+}
+
+func bigHistory(turns int) []providers.Message {
+	msgs := []providers.Message{{Role: "system", Content: agentSystemForTest}}
+	msgs = append(msgs, providers.Message{Role: "user", Content: strings.Repeat("do the thing ", 200)})
+	for i := 0; i < turns; i++ {
+		msgs = append(msgs,
+			providers.Message{Role: "assistant", Content: fmt.Sprintf("step %d answer %s", i, strings.Repeat("detail ", 200))},
+			providers.Message{Role: "tool", Name: "list_dir", Content: fmt.Sprintf("result %d %s", i, strings.Repeat("data ", 200))},
+		)
+	}
+	return msgs
+}
+
+const agentSystemForTest = "system rules here"
+
+func TestCompactTriggersAndPreservesTail(t *testing.T) {
+	s := &fakeSummarizer{}
+	a := &Agent{Tools: map[string]*ToolHandler{}, Summarizer: s}
+	a.Messages = bigHistory(40) // ~50k chars of history
+
+	a.compactIfNeeded(context.Background())
+	if s.calls != 1 {
+		t.Fatalf("summarizer should be called once, got %d", s.calls)
+	}
+	total := 0
+	for _, m := range a.Messages {
+		total += msgWeight(m)
+	}
+	if total >= compactAt() {
+		t.Fatalf("compaction did not shrink enough: %d chars", total)
+	}
+	// state card present, original system prompt preserved
+	foundCard, foundSys := false, false
+	for _, m := range a.Messages {
+		if m.Role == "system" && strings.Contains(m.Content, "Session state") {
+			foundCard = true
+		}
+		if m.Role == "system" && m.Content == agentSystemForTest {
+			foundSys = true
+		}
+	}
+	if !foundCard || !foundSys {
+		t.Fatalf("state card=%v original system=%v", foundCard, foundSys)
+	}
+	// recent turns kept verbatim
+	last := a.Messages[len(a.Messages)-1]
+	if !strings.Contains(last.Content, "result 39") {
+		t.Fatal("recent tool results must stay verbatim")
+	}
+	// second call is a no-op below threshold
+	a.compactIfNeeded(context.Background())
+	if s.calls != 1 {
+		t.Fatal("compaction must not retrigger below threshold")
+	}
+}
+
+func TestCompactSafeBoundary(t *testing.T) {
+	msgs := []providers.Message{
+		{Role: "system", Content: "sys"},
+		{Role: "user", Content: strings.Repeat("u", 30000)},
+		{Role: "assistant", ToolCalls: []providers.ToolCall{{ID: "t1", Type: "function"}}}, // args set below
+		{Role: "tool", Content: strings.Repeat("t", 30000)},
+		{Role: "assistant", Content: strings.Repeat("a", 50)},
+	}
+	msgs[2].ToolCalls[0].Function.Name = "run_command"
+	msgs[2].ToolCalls[0].Function.Arguments = "{}"
+	cut := safeBoundary(msgs, 2) // would split the tool-call group
+	if cut != 4 {
+		t.Fatalf("boundary must advance to the tool-free assistant, got %d", cut)
+	}
+}
+
+func TestCompactSkipsWithoutSummarizer(t *testing.T) {
+	a := &Agent{Tools: map[string]*ToolHandler{}}
+	a.Messages = bigHistory(40)
+	a.compactIfNeeded(context.Background()) // must not panic
+	if len(a.Messages) == 0 {
+		t.Fatal("history must be untouched without a summarizer")
 	}
 }
