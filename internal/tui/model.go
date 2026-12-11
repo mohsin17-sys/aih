@@ -171,6 +171,7 @@ type Model struct {
 	approvalReqs chan agent.ApprovalRequest
 	approvalRes  chan bool
 	pending      *agent.ApprovalRequest
+	autoApprove  bool // config/env auto-approve: no y/n prompts, badge shown
 
 	thinking      bool
 	thinkingStart time.Time
@@ -208,15 +209,31 @@ type layerState struct {
 	up    bool
 }
 
-// New builds the TUI model with a live agent and an interactive approver.
+// New builds the TUI model with a live agent. With auto-approve on
+// (config [safety] auto_approve_all, or AIH_AUTO_APPROVE_ALL=1), the
+// agent runs with the config's approval policy instead of the interactive
+// y/n prompt — intended for unattended sessions; the status bar shows a
+// persistent AUTO-APPROVE badge so it is never on silently.
 func New(wd string) (Model, error) {
 	reqs := make(chan agent.ApprovalRequest)
 	res := make(chan bool)
 
-	ag, err := app.NewAgent(wd, func(r agent.ApprovalRequest) bool {
-		reqs <- r
-		return <-res
-	})
+	cfg, cfgErr := config.Load()
+	autoApprove := os.Getenv("AIH_AUTO_APPROVE_ALL") == "1" ||
+		(cfgErr == nil && cfg.Safety.AutoApproveAll)
+
+	var ag *agent.Agent
+	var err error
+	if autoApprove {
+		// nil approver → app.NewAgent applies the config safety policy,
+		// which with auto_approve_all approves every sensitive call.
+		ag, err = app.NewAgent(wd, nil)
+	} else {
+		ag, err = app.NewAgent(wd, func(r agent.ApprovalRequest) bool {
+			reqs <- r
+			return <-res
+		})
+	}
 	if err != nil {
 		return Model{}, err
 	}
@@ -228,7 +245,7 @@ func New(wd string) (Model, error) {
 	ti.Focus()
 
 	var layers []layerState
-	if cfg, err := config.Load(); err == nil {
+	if cfgErr == nil {
 		layers = layersFromConfig(cfg)
 	}
 
@@ -238,6 +255,7 @@ func New(wd string) (Model, error) {
 
 	return Model{
 		input:        ti,
+		autoApprove:  autoApprove,
 		vp:           viewport.New(0, 0),
 		ag:           ag,
 		events:       make(chan agent.Event, 64),
@@ -646,6 +664,10 @@ func (m Model) View() string {
 	//  separators — brand, state, lights, then the progressive-disclosure
 	// key hints and the editable footer on the right.
 	segments := []string{pwBrandStyle.Render("◤ FRIDAY"), lightsSeg}
+	if m.autoApprove {
+		// Never silent: unattended auto-approve stays on the bar.
+		segments = append(segments, errStyle.Render("AUTO-APPROVE"))
+	}
 	switch {
 	case m.pending != nil:
 		segments = append(segments, pwThinkStyle.Render("🔑 y / n: "+m.pending.Tool))
@@ -653,7 +675,10 @@ func (m Model) View() string {
 		elapsed := time.Since(m.thinkingStart).Truncate(time.Second)
 		segments = append(segments, pwThinkStyle.Render(m.spin.View()+" thinking "+elapsed.String()))
 	}
-	hints := pwHintStyle.Render("enter send · y/n approve · ctrl+c quit")
+	hints := pwHintStyle.Render("enter send · ctrl+c quit")
+	if !m.autoApprove {
+		hints = pwHintStyle.Render("enter send · y/n approve · ctrl+c quit")
+	}
 	foot := pwFootStyle.Render(footerText())
 	gap := strings.Repeat(" ", maxInt(1, m.width-ansiWidth(segments)-lipgloss.Width(hints)-lipgloss.Width(foot)))
 	var line strings.Builder

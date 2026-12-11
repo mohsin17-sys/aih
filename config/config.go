@@ -124,9 +124,11 @@ type Config struct {
 	Safety struct {
 		AutoApproveWrite bool `toml:"auto_approve_write"`
 		AutoApproveShell bool `toml:"auto_approve_shell"`
-		// AutoApproveAll approves EVERY sensitive call in headless (-e) mode,
-		// including delegation runners and MCP tools flagged approve = true.
-		// The TUI ignores it and always asks. Intended for unattended runs.
+		// AutoApproveAll approves EVERY sensitive call — headless (-e) and
+		// the TUI alike — including delegation runners and MCP tools flagged
+		// approve = true. Intended for unattended runs. AIH_AUTO_APPROVE_ALL=1
+		// overrides it on. The TUI shows a persistent AUTO-APPROVE badge when
+		// this is on, so it is never on silently.
 		AutoApproveAll bool    `toml:"auto_approve_all"`
 		MaxCostUSD     float64 `toml:"max_cost_usd"`
 	} `toml:"safety"`
