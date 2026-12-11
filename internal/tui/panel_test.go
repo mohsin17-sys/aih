@@ -32,8 +32,8 @@ func TestSideLinesTelemetry(t *testing.T) {
 		"subq-savant-1.4 100/50",
 		"200/80",
 		"500/1.5k",
-		"Tokens in:  4.6k", // 100+4302+200 (qwen editor excluded by design)
-		"Tokens out: 164",
+		"Tokens in:  ", meter(4302+200, meterMax), "4.6k", // 100+4302+200 (qwen editor excluded); bar between label and value
+		"Tokens out: ", meter(164, meterMax), "164",
 		"Editor avg: 4.2s",
 	} {
 		if !strings.Contains(panel, want) {

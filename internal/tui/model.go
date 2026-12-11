@@ -24,7 +24,9 @@ import (
 )
 
 var (
-	borderStyle    = lipgloss.NewStyle().Border(lipgloss.NormalBorder()).BorderForeground(lipgloss.Color("42"))
+	// Panels: rounded (btop/glow convention), with a state-reactive chat
+	// border — the frame glows by what friday is doing right now.
+	borderStyle    = lipgloss.NewStyle().Border(lipgloss.RoundedBorder())
 	titleStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("42")).Bold(true)
 	userStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("252"))
 	assistantStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("46"))
@@ -40,21 +42,42 @@ var (
 	thinkStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
 
 	// FRIDAY branding — Blade Runner neon: magenta glow, cyan chrome, dark
-	// purple shadows. Layers light up in the status bar; a dark-purple model
-	// name means the endpoint answered.
+	// purple shadows.
 	neonStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("201")).Bold(true)
 	shadowStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("93"))
 	footerStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("46"))
-	layerDotStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("201"))      // lit dot
-	layerNameSty  = lipgloss.NewStyle().Foreground(lipgloss.Color("57")).Bold(true) // dark purple model name
-	layerOffStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))      // dark layer
+	layerDotStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("201")) // lit dot
+	layerNameSty  = lipgloss.NewStyle().Foreground(lipgloss.Color("231")) // model name on the purple segment
+	layerOffStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("245")) // dark layer
 
-	// HUD section styling, modelled on the reference shot: section headers in
-	// cyan chrome, green dot = healthy, amber dot = down, plain model names.
+	// HUD section styling: section headers in cyan chrome, green dot =
+	// healthy, amber dot = down, plain model names.
 	sectionStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("51")).Bold(true)
 	upStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("84"))
 	downStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
 	kvKeyStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
+
+	// Title chips (reference shot: " Chat " tag in the border) and the
+	// powerline status bar (vim-airline/lazygit convention): colored blocks
+	// with  separators, semantic colors only.
+	titleTagStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("231")).
+			Background(lipgloss.Color("57")).
+			Bold(true).Padding(0, 1)
+	pwBrandStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("16")).
+			Background(lipgloss.Color("201")).Bold(true).Padding(0, 1)
+	pwLightsStyle = lipgloss.NewStyle().
+			Background(lipgloss.Color("57")).Padding(0, 1)
+	pwThinkStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("16")).
+			Background(lipgloss.Color("214")).Bold(true).Padding(0, 1)
+	pwHintStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("250")).
+			Background(lipgloss.Color("236")).Padding(0, 1)
+	pwFootStyle = lipgloss.NewStyle().
+			Foreground(lipgloss.Color("16")).
+			Background(lipgloss.Color("240")).Padding(0, 1)
 )
 
 const (
@@ -126,8 +149,8 @@ func branding() string {
 
 // layerMsg reports one model layer's health after a ping.
 type layerMsg struct {
-	name  string
-	up    bool
+	name string
+	up   bool
 }
 
 type agentEventMsg agent.Event
@@ -151,15 +174,15 @@ type Model struct {
 	thinking      bool
 	thinkingStart time.Time
 	bannerShown   bool
-	layaCalls    int
-	mcpCalls     int
-	runnerCalls  int
-	editorCalls  int
-	toolCalls    int
-	filesChanged []string
-	clipWidth    int
-	ready        bool
-	quitting     bool
+	layaCalls     int
+	mcpCalls      int
+	runnerCalls   int
+	editorCalls   int
+	toolCalls     int
+	filesChanged  []string
+	clipWidth     int
+	ready         bool
+	quitting      bool
 
 	// telemetry
 	tokensIn    int
@@ -553,50 +576,73 @@ func (m Model) View() string {
 		return "loading…"
 	}
 
-	left := borderStyle.
+	// State-reactive frames (contextual intelligence): the chat panel border
+	// glows by what friday is doing — violet idle, amber working, magenta
+	// approval. The side panel stays calm; the input row is dim chrome.
+	frame := "129"
+	if m.pending != nil {
+		frame = "201"
+	} else if m.thinking {
+		frame = "214"
+	}
+	chatBorder := borderStyle.BorderForeground(lipgloss.Color(frame))
+
+	left := chatBorder.
 		Width(m.vp.Width + 2).
 		Height(m.vp.Height + 2).
 		Render(lipgloss.JoinVertical(lipgloss.Left,
-			titleStyle.Render(" FRIDAY "),
+			titleTagStyle.Render(" FRIDAY "),
 			m.vp.View(),
 		))
 
-	right := borderStyle.
+	right := borderStyle.BorderForeground(lipgloss.Color("93")).
 		Width(sidePanelWidth).
 		Height(m.vp.Height + 2).
 		Render(lipgloss.JoinVertical(lipgloss.Left,
-			titleStyle.Render(" Context "),
+			titleTagStyle.Render(" Context "),
 			strings.Join(m.sideLines(), "\n"),
 		))
 
-	inputRow := borderStyle.
+	inputRow := borderStyle.BorderForeground(lipgloss.Color("240")).
 		Width(m.width - 2).
 		Render(inputStyle.Render("  " + m.input.View()))
 
-	// Blade Runner layer lights: a lit magenta dot with the model name in
-	// dark purple for each healthy layer; dark grey when the layer is down.
-	// The lights never disappear: thinking and approvals render as extra
-	// segments beside them, never as a takeover of the whole line.
+	// Blade Runner layer lights: a lit magenta dot with the model name for
+	// each healthy layer; dim when down. The lights never disappear: thinking
+	// and approvals render as extra powerline segments, never a takeover.
 	var lights strings.Builder
 	for _, l := range m.layers {
 		short := clip(l.model, 24)
 		if l.up {
 			lights.WriteString(" " + layerDotStyle.Render("●") + layerNameSty.Render(" "+short))
 		} else {
-			lights.WriteString(" " + layerOffStyle.Render("○ " + short))
+			lights.WriteString(" " + layerOffStyle.Render("○ "+short))
 		}
 	}
-	statusLeft := neonStyle.Render("◤ FRIDAY ▸") + lights.String()
-	if m.pending != nil {
-		statusLeft = askStyle.Render("🔑 y / n: "+m.pending.Tool) + statusStyle.Render(" "+lights.String())
-	} else if m.thinking {
+	lightsSeg := pwLightsStyle.Render(lights.String())
+
+	// Powerline status bar (lazygit/airline convention): semantic blocks with
+	//  separators — brand, state, lights, then the progressive-disclosure
+	// key hints and the editable footer on the right.
+	segments := []string{pwBrandStyle.Render("◤ FRIDAY"), lightsSeg}
+	switch {
+	case m.pending != nil:
+		segments = append(segments, pwThinkStyle.Render("🔑 y / n: "+m.pending.Tool))
+	case m.thinking:
 		elapsed := time.Since(m.thinkingStart).Truncate(time.Second)
-		statusLeft = thinkStyle.Render(m.spin.View()+" thinking "+elapsed.String()) + statusStyle.Render(" "+lights.String())
+		segments = append(segments, pwThinkStyle.Render(m.spin.View()+" thinking "+elapsed.String()))
 	}
-	footer := footerStyle.Render(footerText())
-	status := statusStyle.Render(" "+statusLeft) +
-		strings.Repeat(" ", maxInt(1, m.width-lipgloss.Width(statusLeft)-lipgloss.Width(footer)-2)) +
-		footer
+	hints := pwHintStyle.Render("enter send · y/n approve · ctrl+c quit")
+	foot := pwFootStyle.Render(footerText())
+	gap := strings.Repeat(" ", maxInt(1, m.width-ansiWidth(segments)-lipgloss.Width(hints)-lipgloss.Width(foot)))
+	var line strings.Builder
+	for i, seg := range segments {
+		if i > 0 {
+			line.WriteString(pwBrandStyle.Render(""))
+		}
+		line.WriteString(seg)
+	}
+	status := line.String() + gap + hints + foot
 
 	return lipgloss.JoinVertical(lipgloss.Left,
 		lipgloss.JoinHorizontal(lipgloss.Top, left, " ", right),
@@ -638,8 +684,8 @@ func (m Model) sideLines() []string {
 	lines = append(lines,
 		"",
 		sectionStyle.Render("Session"),
-		fmt.Sprintf("Tokens in:  %s", human(m.tokensIn)),
-		fmt.Sprintf("Tokens out: %s", human(m.tokensOut)),
+		fmt.Sprintf("Tokens in:  %s %s", meter(m.tokensIn, meterMax), human(m.tokensIn)),
+		fmt.Sprintf("Tokens out: %s %s", meter(m.tokensOut, meterMax), human(m.tokensOut)),
 		fmt.Sprintf("Editor avg: %s", avgMs(m.qwenMsTotal, m.qwenCalls)),
 		fmt.Sprintf("Cost:       %s", costStr(m.tokensIn, m.tokensOut)),
 	)
@@ -658,6 +704,33 @@ func (m Model) sideLines() []string {
 }
 
 // ---- small helpers ----
+
+// meterMax caps the session token meters (10 cells each side-panel row).
+const meterMax = 200_000
+
+// meter renders a k9s-style inline bar: filled cells first, dim cells after.
+func meter(v, max int) string {
+	const cells = 10
+	if max < 1 {
+		max = 1
+	}
+	filled := v * cells / max
+	if filled > cells {
+		filled = cells
+	}
+	bar := upStyle.Render(strings.Repeat("▮", filled)) +
+		kvKeyStyle.Render(strings.Repeat("▯", cells-filled))
+	return bar
+}
+
+// ansiWidth sums the printable widths of already-rendered segments.
+func ansiWidth(segments []string) int {
+	w := 0
+	for _, s := range segments {
+		w += lipgloss.Width(s)
+	}
+	return w
+}
 
 func clip(s string, n int) string {
 	r := []rune(s)
