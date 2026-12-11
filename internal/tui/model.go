@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"time"
 
+	"github.com/charmbracelet/bubbles/spinner"
 	"github.com/charmbracelet/bubbles/textinput"
 	"github.com/charmbracelet/bubbles/viewport"
 	tea "github.com/charmbracelet/bubbletea"
@@ -47,6 +48,13 @@ var (
 	layerDotStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("201"))      // lit dot
 	layerNameSty  = lipgloss.NewStyle().Foreground(lipgloss.Color("57")).Bold(true) // dark purple model name
 	layerOffStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))      // dark layer
+
+	// HUD section styling, modelled on the reference shot: section headers in
+	// cyan chrome, green dot = healthy, amber dot = down, plain model names.
+	sectionStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("51")).Bold(true)
+	upStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("84"))
+	downStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
+	kvKeyStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
 )
 
 const (
@@ -131,6 +139,7 @@ type Model struct {
 	input         textinput.Model
 	vp            viewport.Model
 	transcript    string // copy-safe
+	spin          spinner.Model
 
 	ag     *agent.Agent
 	events chan agent.Event
@@ -139,8 +148,9 @@ type Model struct {
 	approvalRes  chan bool
 	pending      *agent.ApprovalRequest
 
-	thinking     bool
-	bannerShown  bool
+	thinking      bool
+	thinkingStart time.Time
+	bannerShown   bool
 	layaCalls    int
 	mcpCalls     int
 	runnerCalls  int
@@ -197,6 +207,10 @@ func New(wd string) (Model, error) {
 		layers = layersFromConfig(cfg)
 	}
 
+	sp := spinner.New()
+	sp.Spinner = spinner.MiniDot
+	sp.Style = thinkStyle
+
 	return Model{
 		input:        ti,
 		vp:           viewport.New(0, 0),
@@ -205,11 +219,12 @@ func New(wd string) (Model, error) {
 		approvalReqs: reqs,
 		approvalRes:  res,
 		layers:       layers,
+		spin:         sp,
 	}, nil
 }
 
 func (m Model) Init() tea.Cmd {
-	cmds := []tea.Cmd{textinput.Blink}
+	cmds := []tea.Cmd{textinput.Blink, m.spin.Tick}
 	for _, l := range m.layers {
 		cmds = append(cmds, pingLayer(l))
 	}
@@ -314,6 +329,11 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
+	case spinner.TickMsg:
+		var cmd tea.Cmd
+		m.spin, cmd = m.spin.Update(msg)
+		return m, cmd
+
 	case layerMsg:
 		for i := range m.layers {
 			if m.layers[i].name == msg.name {
@@ -391,6 +411,7 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 			m.ag.Messages = append(m.ag.Messages, providers.Message{Role: "user", Content: line})
 			m.appendTranscript(userStyle.Render("you: ") + clip(line, maxInt(10, m.clipWidth)) + "\n")
 			m.thinking = true
+			m.thinkingStart = time.Now()
 			m.input.Blur()
 			m.ag.Emit = func(ev agent.Event) { m.events <- ev }
 			return m, tea.Batch(m.startAgent(), waitEvent(m.events), waitApproval(m.approvalReqs))
@@ -554,6 +575,8 @@ func (m Model) View() string {
 
 	// Blade Runner layer lights: a lit magenta dot with the model name in
 	// dark purple for each healthy layer; dark grey when the layer is down.
+	// The lights never disappear: thinking and approvals render as extra
+	// segments beside them, never as a takeover of the whole line.
 	var lights strings.Builder
 	for _, l := range m.layers {
 		short := clip(l.model, 24)
@@ -563,12 +586,12 @@ func (m Model) View() string {
 			lights.WriteString(" " + layerOffStyle.Render("○ " + short))
 		}
 	}
-	prefix := neonStyle.Render("◤ FRIDAY ▸")
-	statusLeft := prefix + lights.String()
+	statusLeft := neonStyle.Render("◤ FRIDAY ▸") + lights.String()
 	if m.pending != nil {
-		statusLeft = askStyle.Render("🔑 approval needed: y / n")
+		statusLeft = askStyle.Render("🔑 y / n: "+m.pending.Tool) + statusStyle.Render(" "+lights.String())
 	} else if m.thinking {
-		statusLeft = thinkStyle.Render("⏳ thinking…")
+		elapsed := time.Since(m.thinkingStart).Truncate(time.Second)
+		statusLeft = thinkStyle.Render(m.spin.View()+" thinking "+elapsed.String()) + statusStyle.Render(" "+lights.String())
 	}
 	footer := footerStyle.Render(footerText())
 	status := statusStyle.Render(" "+statusLeft) +
@@ -582,9 +605,19 @@ func (m Model) View() string {
 	)
 }
 
-// sideLines builds the live context panel.
+// sideLines builds the live context panel, structured like the reference
+// HUD: a Layers section with tier dots first, then Context, then Session.
 func (m Model) sideLines() []string {
-	lines := []string{
+	lines := []string{sectionStyle.Render("Layers")}
+	for _, l := range m.layers {
+		name := clip(l.model, sidePanelWidth-16)
+		if l.up {
+			lines = append(lines, " "+upStyle.Render("●")+" "+clip(l.name, 9)+" "+name)
+		} else {
+			lines = append(lines, " "+downStyle.Render("○")+" "+clip(l.name, 9)+" "+name)
+		}
+	}
+	lines = append(lines, "", sectionStyle.Render("Context"),
 		fmt.Sprintf("Tool calls:  %d", m.toolCalls),
 		fmt.Sprintf("MCP calls:   %d", m.mcpCalls),
 		fmt.Sprintf("Delegations: %d", m.runnerCalls),
@@ -592,13 +625,10 @@ func (m Model) sideLines() []string {
 		fmt.Sprintf("Editor calls:%d", m.editorCalls),
 		"",
 		fmt.Sprintf("Files changed: %d", len(m.filesChanged)),
-		"",
-		fmt.Sprintf("Tokens in:  %s", human(m.tokensIn)),
-		fmt.Sprintf("Tokens out: %s", human(m.tokensOut)),
-	}
+	)
 	// per-model usage: local main, online preplan/fallback, editor, runners
 	if len(m.tokOrder) > 0 {
-		lines = append(lines, "By model:")
+		lines = append(lines, "", sectionStyle.Render("By model:"))
 		for _, name := range m.tokOrder {
 			t := m.tokByModel[name]
 			lines = append(lines, fmt.Sprintf("  %s %s/%s",
@@ -606,9 +636,17 @@ func (m Model) sideLines() []string {
 		}
 	}
 	lines = append(lines,
+		"",
+		sectionStyle.Render("Session"),
+		fmt.Sprintf("Tokens in:  %s", human(m.tokensIn)),
+		fmt.Sprintf("Tokens out: %s", human(m.tokensOut)),
 		fmt.Sprintf("Editor avg: %s", avgMs(m.qwenMsTotal, m.qwenCalls)),
 		fmt.Sprintf("Cost:       %s", costStr(m.tokensIn, m.tokensOut)),
 	)
+	if m.thinking {
+		lines = append(lines, thinkStyle.Render(fmt.Sprintf("working %s",
+			time.Since(m.thinkingStart).Truncate(time.Second))))
+	}
 	for _, f := range m.filesChanged {
 		lines = append(lines, "  "+clip(f, sidePanelWidth-4))
 	}
