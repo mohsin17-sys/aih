@@ -38,10 +38,15 @@ var (
 	hintStyle      = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
 	thinkStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("214"))
 
-	// FRIDAY branding
-	neonStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("201"))
-	shadowStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("93"))
-	footerStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("46"))
+	// FRIDAY branding — Blade Runner neon: magenta glow, cyan chrome, dark
+	// purple shadows. Layers light up in the status bar; a dark-purple model
+	// name means the endpoint answered.
+	neonStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("201")).Bold(true)
+	shadowStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("93"))
+	footerStyle   = lipgloss.NewStyle().Foreground(lipgloss.Color("46"))
+	layerDotStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("201"))      // lit dot
+	layerNameSty  = lipgloss.NewStyle().Foreground(lipgloss.Color("57")).Bold(true) // dark purple model name
+	layerOffStyle = lipgloss.NewStyle().Foreground(lipgloss.Color("238"))      // dark layer
 )
 
 const (
@@ -111,9 +116,10 @@ func branding() string {
 
 // ---- messages ----
 
-type mlxHealthMsg struct {
-	up  bool
-	url string
+// layerMsg reports one model layer's health after a ping.
+type layerMsg struct {
+	name  string
+	up    bool
 }
 
 type agentEventMsg agent.Event
@@ -150,11 +156,21 @@ type Model struct {
 	tokensOut   int
 	qwenCalls   int
 	qwenMsTotal int64
-	mlxUp       bool
-	mlxURL      string
+	// model layers: health lights in the status bar, config-ordered
+	// (main, fallback, editor, then local backend tiers like mlx/embedder).
+	layers []layerState
 	// per-model token usage, insertion-ordered for the side panel
 	tokByModel map[string][2]int
 	tokOrder   []string
+}
+
+// layerState is one monitored endpoint with its display name and model.
+type layerState struct {
+	name  string // short label shown in the status bar
+	model string // model name shown next to the light
+	url   string // base to probe (…/v1/models)
+	key   string // optional bearer token
+	up    bool
 }
 
 // New builds the TUI model with a live agent and an interactive approver.
@@ -176,6 +192,11 @@ func New(wd string) (Model, error) {
 	ti.CharLimit = 0
 	ti.Focus()
 
+	var layers []layerState
+	if cfg, err := config.Load(); err == nil {
+		layers = layersFromConfig(cfg)
+	}
+
 	return Model{
 		input:        ti,
 		vp:           viewport.New(0, 0),
@@ -183,33 +204,69 @@ func New(wd string) (Model, error) {
 		events:       make(chan agent.Event, 64),
 		approvalReqs: reqs,
 		approvalRes:  res,
+		layers:       layers,
 	}, nil
 }
 
 func (m Model) Init() tea.Cmd {
 	cmds := []tea.Cmd{textinput.Blink}
-	if m.mlxURL == "" {
-		if cfg, err := config.Load(); err == nil && cfg.Editor.BaseURL != "" {
-			m.mlxURL = cfg.Editor.BaseURL
-			cmds = append(cmds, pingMLX(m.mlxURL))
-		}
+	for _, l := range m.layers {
+		cmds = append(cmds, pingLayer(l))
 	}
 	return tea.Batch(cmds...)
 }
 
-// pingMLX checks the local Qwen server every 15s.
-func pingMLX(url string) tea.Cmd {
-	url = strings.TrimSuffix(url, "/v1")
-	if url == "" {
-		return nil
+// layersFromConfig lists every model layer worth a health light: main,
+// fallback (if configured), editor, and every local backend that owns a port
+// (mlx fast tier, llama.cpp embedder, …).
+func layersFromConfig(cfg *config.Config) []layerState {
+	var ls []layerState
+	if cfg.Models.Main.BaseURL != "" {
+		ls = append(ls, layerState{name: "main", model: cfg.Models.Main.Model,
+			url: strings.TrimSuffix(cfg.Models.Main.BaseURL, "/"), key: cfg.Models.Main.Key()})
 	}
+	if cfg.FallbackEnabled() {
+		ls = append(ls, layerState{name: "fallback", model: cfg.Models.Fallback.Model,
+			url: strings.TrimSuffix(cfg.Models.Fallback.BaseURL, "/"), key: cfg.Models.Fallback.Key()})
+	}
+	if u := cfg.EditorBaseURL(); u != "" {
+		ls = append(ls, layerState{name: "editor", model: cfg.EditorModel(), url: u, key: cfg.Models.Editor.Key()})
+	}
+	for _, svc := range cfg.Backends.Services {
+		if svc.Port == 0 {
+			continue
+		}
+		model := ""
+		for i, a := range svc.Args {
+			if a == "--model" && i+1 < len(svc.Args) {
+				model = svc.Args[i+1]
+			}
+		}
+		if strings.HasSuffix(strings.ToLower(model), ".gguf") {
+			model = strings.TrimSuffix(filepath.Base(model), filepath.Ext(model))
+		}
+		ls = append(ls, layerState{name: svc.Name, model: model,
+			url: fmt.Sprintf("http://127.0.0.1:%d", svc.Port)})
+	}
+	return ls
+}
+
+// pingLayer probes one layer every 15s and reports its health.
+func pingLayer(l layerState) tea.Cmd {
 	return tea.Tick(15*time.Second, func(time.Time) tea.Msg {
-		resp, err := (&http.Client{Timeout: 2 * time.Second}).Get(url + "/v1/models")
+		req, err := http.NewRequest(http.MethodGet, l.url+"/v1/models", nil)
 		if err != nil {
-			return mlxHealthMsg{up: false, url: url}
+			return layerMsg{name: l.name, up: false}
+		}
+		if l.key != "" {
+			req.Header.Set("Authorization", "Bearer "+l.key)
+		}
+		resp, err := (&http.Client{Timeout: 2 * time.Second}).Do(req)
+		if err != nil {
+			return layerMsg{name: l.name, up: false}
 		}
 		resp.Body.Close()
-		return mlxHealthMsg{up: resp.StatusCode == 200, url: url}
+		return layerMsg{name: l.name, up: resp.StatusCode == 200}
 	})
 }
 
@@ -257,10 +314,18 @@ func (m Model) Update(msg tea.Msg) (tea.Model, tea.Cmd) {
 		}
 		return m, nil
 
-	case mlxHealthMsg:
-		m.mlxUp = msg.up
-		m.mlxURL = msg.url
-		return m, pingMLX(msg.url)
+	case layerMsg:
+		for i := range m.layers {
+			if m.layers[i].name == msg.name {
+				m.layers[i].up = msg.up
+			}
+		}
+		for _, l := range m.layers {
+			if l.name == msg.name {
+				return m, pingLayer(l)
+			}
+		}
+		return m, nil
 
 	case agentEventMsg:
 		m.renderEvent(agent.Event(msg))
@@ -487,11 +552,19 @@ func (m Model) View() string {
 		Width(m.width - 2).
 		Render(inputStyle.Render("  " + m.input.View()))
 
-	dot := "○"
-	if m.mlxUp {
-		dot = "●"
+	// Blade Runner layer lights: a lit magenta dot with the model name in
+	// dark purple for each healthy layer; dark grey when the layer is down.
+	var lights strings.Builder
+	for _, l := range m.layers {
+		short := clip(l.model, 24)
+		if l.up {
+			lights.WriteString(" " + layerDotStyle.Render("●") + layerNameSty.Render(" "+short))
+		} else {
+			lights.WriteString(" " + layerOffStyle.Render("○ " + short))
+		}
 	}
-	statusLeft := "friday ▸ " + m.ag.Planner.Name() + " ▸ editor " + dot
+	prefix := neonStyle.Render("◤ FRIDAY ▸")
+	statusLeft := prefix + lights.String()
 	if m.pending != nil {
 		statusLeft = askStyle.Render("🔑 approval needed: y / n")
 	} else if m.thinking {
