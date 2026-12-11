@@ -34,6 +34,7 @@ var (
 	resultStyle    = lipgloss.NewStyle().Foreground(lipgloss.Color("245"))
 	jevStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("226"))
 	errStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("203"))
+	watchStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("87")) // bright cyan — watcher reviews
 	okStyle        = lipgloss.NewStyle().Foreground(lipgloss.Color("84"))
 	askStyle       = lipgloss.NewStyle().Foreground(lipgloss.Color("213")).Bold(true)
 	inputStyle     = lipgloss.NewStyle().Foreground(lipgloss.Color("42"))
@@ -179,6 +180,7 @@ type Model struct {
 	runnerCalls   int
 	editorCalls   int
 	toolCalls     int
+	watcherCalls  int
 	filesChanged  []string
 	clipWidth     int
 	ready         bool
@@ -492,6 +494,22 @@ func (m *Model) renderEvent(ev agent.Event) {
 	case "error":
 		m.appendTranscript(errStyle.Render("✗ "+ev.Tool+": "+clip(firstLine(ev.Result), maxInt(10, m.clipWidth-2))) + "\n")
 
+	case "watcher":
+		// Pseudo-event from the loop: a review is starting (not counted).
+		if ev.Tool == "trigger" {
+			m.appendTranscript(watchStyle.Render("⚖ watchers reviewing ("+clip(firstLine(ev.Result), maxInt(10, m.clipWidth-24))+")") + "\n")
+			return
+		}
+		m.watcherCalls++
+		style := watchStyle
+		if strings.HasPrefix(ev.Result, "LOOP") ||
+			strings.HasPrefix(ev.Result, "HALLUCINATION") ||
+			strings.HasPrefix(ev.Result, "WRONG_APPROACH") ||
+			strings.HasPrefix(ev.Result, "unavailable") {
+			style = errStyle
+		}
+		m.appendTranscript(style.Render("⚖ "+ev.Tool+": "+clip(firstLine(ev.Result), maxInt(10, m.clipWidth-4))) + "\n")
+
 	case "assistant":
 		m.appendTranscript(assistantStyle.Render(wrap(ev.Content, m.clipWidth)) + "\n\n")
 
@@ -667,6 +685,7 @@ func (m Model) sideLines() []string {
 		fmt.Sprintf("Tool calls:  %d", m.toolCalls),
 		fmt.Sprintf("MCP calls:   %d", m.mcpCalls),
 		fmt.Sprintf("Delegations: %d", m.runnerCalls),
+		watchStyle.Render(fmt.Sprintf("Watch reviews: %d", m.watcherCalls)),
 		fmt.Sprintf("Laya calls:  %d", m.layaCalls),
 		fmt.Sprintf("Editor calls:%d", m.editorCalls),
 		"",

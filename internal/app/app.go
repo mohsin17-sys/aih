@@ -2,6 +2,7 @@
 package app
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -115,6 +116,22 @@ func NewAgent(wd string, approver func(agent.ApprovalRequest) bool) (*agent.Agen
 		ag.Approve = func(r agent.ApprovalRequest) bool {
 			return (r.Tool == "write_file" && cfg.Safety.AutoApproveWrite) ||
 				(r.Tool == "run_command" && cfg.Safety.AutoApproveShell)
+		}
+	}
+
+	// ---- watchers (hard rule): installed CLI reviewers review the session
+	// automatically. The loop schedules them (watch.go); each review is
+	// read-only by instruction and a steer verdict is mandatory for the
+	// main model.
+	for _, name := range []string{"claude_run", "agy_run"} {
+		if h, ok := runnerTools[name]; ok {
+			runner := h
+			ag.Watchers = append(ag.Watchers, agent.Watcher{
+				Name: name,
+				Ask: func(ctx context.Context, prompt string) (string, error) {
+					return runner.Run(agent.ToolContext{}, map[string]any{"prompt": prompt})
+				},
+			})
 		}
 	}
 	return ag, nil

@@ -210,6 +210,23 @@ per-command: `cat a && rm b` is *not* read-only. Commands time out after
 30 seconds. Denied agents are told not to retry and to state the limitation
 in their answer.
 
+## Watcher reviews (hard rule)
+
+Installed CLI runners `claude_run` and `agy_run` are wired as **watchers**: the
+run loop itself — not the model — decides when they review the session. A
+review fires on a schedule (every 8 steps, `AIH_WATCH_EVERY`), after 3
+consecutive tool errors, and when the spin guard sees repeated identical
+calls. Each watcher gets a read-only transcript digest and must answer with
+exactly one verdict: `OK`, `LOOP`, `HALLUCINATION` or `WRONG_APPROACH`.
+
+A steer verdict is mandatory: it is injected into the model's context as a
+`WATCHER STEER` system message, the system prompt forbids continuing the
+flagged behaviour, and spin/error state resets so the changed approach starts
+clean. Watcher verdicts appear live in the transcript as `⚖ claude_run: ...`
+(cyan for OK, red for a steer) and in the panel as **Watch reviews**. Watchers
+are reviewers only — they cannot edit files; their verdicts are instructions
+to the main planner, enforced by the harness.
+
 ## The telemetry panel
 
 The right side of the TUI shows live session stats:

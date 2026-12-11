@@ -24,6 +24,10 @@ Rules:
 - a gate that exits non-zero is RED: fix it or record it as blocked; never commit a change
   whose gates you have not seen pass, and never re-run a red gate "with more force"
 - when the task is complete, reply with a short summary and no tool calls
+- watchers review this session automatically (claude_run, agy_run or any configured
+  reviewer); a message beginning "WATCHER STEER" is a hard rule: comply immediately —
+  change approach, verify your claims against real files or command output, or stop.
+  Never continue the behaviour the watcher flagged.
 - in an unattended loop (one task of many, invoked repeatedly): completing one milestone is
   a START, not the end — when you finish a milestone, continue with the next open item from
   the task's own work list; only end the run when the WHOLE task is verified done or you are
@@ -51,6 +55,11 @@ type Agent struct {
 	// stream tool calls live; headless mode prints from it.
 	Emit func(Event)
 
+	// Watchers are external reviewers consulted automatically by the run
+	// loop (see watch.go): periodically, on spin-guard escalation and after
+	// repeated errors. A steer verdict from any watcher is mandatory.
+	Watchers []Watcher
+
 	// Session telemetry
 	TokensIn  int `json:"tokens_in"`
 	TokensOut int `json:"tokens_out"`
@@ -61,6 +70,10 @@ type Agent struct {
 	// result gets a GUARD warning telling the model to change approach.
 	spinKey   string
 	spinCount int
+
+	// errStreak: consecutive tool errors. Three or more force a watcher
+	// review (see watch.go) regardless of the periodic interval.
+	errStreak int
 }
 
 // spinCheck tracks consecutive identical tool calls and returns how many
@@ -147,9 +160,11 @@ func (a *Agent) Step(ctx context.Context) (done bool, err error) {
 		}
 		if err != nil {
 			msg.Content = "ERROR: " + err.Error()
+			a.errStreak++
 			a.record(Event{Type: "error", Tool: call.Function.Name, Result: err.Error()})
 		} else {
 			msg.Content = result
+			a.errStreak = 0
 			a.record(Event{Type: "tool_result", Tool: call.Function.Name, Result: result})
 		}
 		if spin >= 3 {
@@ -165,13 +180,29 @@ func (a *Agent) Step(ctx context.Context) (done bool, err error) {
 
 func (a *Agent) Run(ctx context.Context, maxSteps int) error {
 	a.applyPreplan()
+	stepsSinceWatch := 0
 	for i := 0; i < maxSteps; i++ {
 		done, err := a.Step(ctx)
+		stepsSinceWatch++
 		if err != nil {
 			return err
 		}
 		if done {
 			return nil
+		}
+		// Hard rule: the harness — not the model — schedules watcher
+		// reviews, and a steer verdict is injected as a mandatory system
+		// message (see watch.go).
+		if a.watcherDue(stepsSinceWatch, a.spinCount, a.errStreak) {
+			a.record(Event{Type: "watcher", Tool: "trigger",
+				Result: fmt.Sprintf("review at step %d", i+1)})
+			for _, v := range a.runWatchers(ctx,
+				"The agent is mid-task; check for loops, hallucinations or a wrong approach.") {
+				if steerKinds[v.Kind] {
+					a.applySteer(v)
+				}
+			}
+			stepsSinceWatch = 0
 		}
 	}
 	return fmt.Errorf("max steps (%d) reached", maxSteps)
